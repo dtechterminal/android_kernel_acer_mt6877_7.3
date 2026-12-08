@@ -21,6 +21,7 @@
 #include "mt6735-pm-domains.h"
 #include "mt6795-pm-domains.h"
 #include "mt6858-pm-domains.h"
+#include "mt6877-pm-domains.h"
 #include "mt6893-pm-domains.h"
 #include "mt8167-pm-domains.h"
 #include "mt8173-pm-domains.h"
@@ -72,6 +73,7 @@ struct scpsys_domain {
 	int num_subsys_clks;
 	struct clk_bulk_data *subsys_clks;
 	struct regulator *supply;
+	int transition_error;
 };
 
 struct scpsys {
@@ -222,13 +224,16 @@ static int scpsys_bus_protect_clear(struct scpsys_domain *pd,
 	u32 sta_mask = bpd->bus_prot_sta_mask;
 	u32 expected_ack;
 	u32 val;
+	int ret;
 
 	expected_ack = (bpd->bus_prot_sta_block == BUS_PROT_BLOCK_INFRA_NAO ? sta_mask : 0);
 
 	if (bpd->flags & BUS_PROT_REG_UPDATE)
-		regmap_clear_bits(regmap, bpd->bus_prot_clr, bpd->bus_prot_set_clr_mask);
+		ret = regmap_clear_bits(regmap, bpd->bus_prot_clr, bpd->bus_prot_set_clr_mask);
 	else
-		regmap_write(regmap, bpd->bus_prot_clr, bpd->bus_prot_set_clr_mask);
+		ret = regmap_write(regmap, bpd->bus_prot_clr, bpd->bus_prot_set_clr_mask);
+	if (MTK_SCPD_CAPS(pd, MTK_SCPD_STAGGER_POWER_ACK) && ret)
+		return ret;
 
 	if (bpd->flags & BUS_PROT_IGNORE_CLR_ACK)
 		return 0;
@@ -245,11 +250,14 @@ static int scpsys_bus_protect_set(struct scpsys_domain *pd,
 	struct regmap *regmap = scpsys_bus_protect_get_regmap(pd, bpd);
 	u32 sta_mask = bpd->bus_prot_sta_mask;
 	u32 val;
+	int ret;
 
 	if (bpd->flags & BUS_PROT_REG_UPDATE)
-		regmap_set_bits(regmap, bpd->bus_prot_set, bpd->bus_prot_set_clr_mask);
+		ret = regmap_set_bits(regmap, bpd->bus_prot_set, bpd->bus_prot_set_clr_mask);
 	else
-		regmap_write(regmap, bpd->bus_prot_set, bpd->bus_prot_set_clr_mask);
+		ret = regmap_write(regmap, bpd->bus_prot_set, bpd->bus_prot_set_clr_mask);
+	if (MTK_SCPD_CAPS(pd, MTK_SCPD_STAGGER_POWER_ACK) && ret)
+		return ret;
 
 	return regmap_read_poll_timeout(sta_regmap, bpd->bus_prot_sta,
 					val, (val & sta_mask) == sta_mask,
@@ -475,11 +483,88 @@ static int scpsys_hwv_power_off(struct generic_pm_domain *genpd)
 	return scpsys_hwv_power_off_internal(pd);
 }
 
+static int scpsys_check_stagger_ack(struct scpsys_domain *pd,
+				  unsigned int expected)
+{
+	unsigned int primary, secondary;
+	int ret;
+
+	ret = regmap_read(pd->scpsys->base, pd->data->pwr_sta_offs, &primary);
+	if (ret)
+		return ret;
+	ret = regmap_read(pd->scpsys->base, pd->data->pwr_sta2nd_offs, &secondary);
+	if (ret)
+		return ret;
+	if ((primary & pd->data->sta_mask) != expected ||
+	    (secondary & pd->data->sta_mask) != expected)
+		return -EIO;
+	return 0;
+}
+
+/*
+ * Some controllers require the first power ACK before the second control bit
+ * changes. MT6877 additionally waits 50 us between the two power-on stages.
+ */
+static int scpsys_ctl_stagger_power(struct scpsys_domain *pd, bool on)
+{
+	struct regmap *base = pd->scpsys->base;
+	unsigned int expected = on ? pd->data->sta_mask : 0;
+	unsigned int val;
+	int ret;
+
+	ret = regmap_update_bits(base, pd->data->ctl_offs, PWR_ON_BIT,
+				 on ? PWR_ON_BIT : 0);
+	if (ret)
+		return ret;
+
+	ret = regmap_read_poll_timeout(base, pd->data->pwr_sta_offs, val,
+				       (val & pd->data->sta_mask) == expected,
+				       MTK_POLL_DELAY_US, MTK_POLL_TIMEOUT);
+	if (ret)
+		goto restore_primary;
+
+	if (on)
+		udelay(50);
+
+	ret = regmap_update_bits(base, pd->data->ctl_offs, PWR_ON_2ND_BIT,
+				 on ? PWR_ON_2ND_BIT : 0);
+	if (ret)
+		goto restore_primary;
+
+	ret = regmap_read_poll_timeout(base, pd->data->pwr_sta2nd_offs, val,
+				       (val & pd->data->sta_mask) == expected,
+				       MTK_POLL_DELAY_US, MTK_POLL_TIMEOUT);
+	if (!ret)
+		ret = scpsys_check_stagger_ack(pd, expected);
+	if (!ret)
+		return 0;
+
+	regmap_update_bits(base, pd->data->ctl_offs, PWR_ON_2ND_BIT,
+			   on ? 0 : PWR_ON_2ND_BIT);
+restore_primary:
+	regmap_update_bits(base, pd->data->ctl_offs, PWR_ON_BIT,
+			   on ? 0 : PWR_ON_BIT);
+	return ret;
+}
+
 static int scpsys_ctl_pwrseq_on(struct scpsys_domain *pd)
 {
 	struct scpsys *scpsys = pd->scpsys;
 	bool do_rtff_nrestore, tmp;
 	int ret;
+
+	if (MTK_SCPD_CAPS(pd, MTK_SCPD_STAGGER_POWER_ACK)) {
+		ret = scpsys_ctl_stagger_power(pd, true);
+		if (ret)
+			return ret;
+		ret = regmap_clear_bits(scpsys->base, pd->data->ctl_offs, PWR_CLK_DIS_BIT);
+		if (ret)
+			return ret;
+		ret = regmap_clear_bits(scpsys->base, pd->data->ctl_offs, PWR_ISO_BIT);
+		if (ret)
+			return ret;
+		return regmap_set_bits(scpsys->base, pd->data->ctl_offs, PWR_RST_B_BIT);
+	}
 
 	/* subsys power on */
 	regmap_set_bits(scpsys->base, pd->data->ctl_offs, PWR_ON_BIT);
@@ -557,6 +642,19 @@ static int scpsys_ctl_pwrseq_off(struct scpsys_domain *pd)
 	struct scpsys *scpsys = pd->scpsys;
 	bool tmp;
 	int ret;
+
+	if (MTK_SCPD_CAPS(pd, MTK_SCPD_STAGGER_POWER_ACK)) {
+		ret = regmap_set_bits(scpsys->base, pd->data->ctl_offs, PWR_ISO_BIT);
+		if (ret)
+			return ret;
+		ret = regmap_clear_bits(scpsys->base, pd->data->ctl_offs, PWR_RST_B_BIT);
+		if (ret)
+			return ret;
+		ret = regmap_set_bits(scpsys->base, pd->data->ctl_offs, PWR_CLK_DIS_BIT);
+		if (ret)
+			return ret;
+		return scpsys_ctl_stagger_power(pd, false);
+	}
 
 	switch (pd->data->rtff_type) {
 	case SCPSYS_RTFF_TYPE_GENERIC:
@@ -693,11 +791,47 @@ static int scpsys_modem_sec_power_on(bool on)
 	return 0;
 }
 
+static int scpsys_transition_failed(struct scpsys_domain *pd, int error)
+{
+	if (MTK_SCPD_CAPS(pd, MTK_SCPD_STAGGER_POWER_ACK) && error) {
+		/* A partial CONN sequence can have lost clocks, reset, or bus access. */
+		WRITE_ONCE(pd->transition_error, error);
+		dev_err(pd->scpsys->dev, "%s: power transition uncertain: %d\n",
+			pd->genpd.name, error);
+	}
+	return error;
+}
+
+static int scpsys_start_device(struct device *dev)
+{
+	struct scpsys_domain *pd = to_scpsys_domain(pd_to_genpd(dev->pm_domain));
+
+	/* GenPD can still report ON after an aborted or partial shutdown. */
+	return READ_ONCE(pd->transition_error);
+}
+
+static int scpsys_stop_device(struct device *dev)
+{
+	/* Pair with start so GenPD also checks status on system resume. */
+	return 0;
+}
+
+static int scpsys_attach_device(struct generic_pm_domain *genpd, struct device *dev)
+{
+	struct scpsys_domain *pd = to_scpsys_domain(genpd);
+
+	return READ_ONCE(pd->transition_error);
+}
+
 static int scpsys_power_on(struct generic_pm_domain *genpd)
 {
 	struct scpsys_domain *pd = container_of(genpd, struct scpsys_domain, genpd);
 	struct scpsys *scpsys = pd->scpsys;
 	int ret;
+
+	ret = READ_ONCE(pd->transition_error);
+	if (ret)
+		return ret;
 
 	ret = scpsys_regulator_enable(pd->supply);
 	if (ret)
@@ -775,6 +909,7 @@ err_disable_subsys_clks:
 		clk_bulk_disable_unprepare(pd->num_subsys_clks,
 					   pd->subsys_clks);
 err_pwr_ack:
+	scpsys_transition_failed(pd, ret);
 	clk_bulk_disable_unprepare(pd->num_clks, pd->clks);
 err_reg:
 	scpsys_regulator_disable(pd->supply);
@@ -838,7 +973,12 @@ static int scpsys_power_off(struct generic_pm_domain *genpd)
 {
 	struct scpsys_domain *pd = container_of(genpd, struct scpsys_domain, genpd);
 
-	return scpsys_power_off_internal(pd);
+	int ret = READ_ONCE(pd->transition_error);
+
+	if (ret)
+		return ret;
+
+	return scpsys_transition_failed(pd, scpsys_power_off_internal(pd));
 }
 
 static struct
@@ -974,6 +1114,11 @@ generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_no
 	if (scpsys->soc_data->type == SCPSYS_MTCMOS_TYPE_DIRECT_CTL) {
 		pd->genpd.power_off = scpsys_power_off;
 		pd->genpd.power_on = scpsys_power_on;
+		if (MTK_SCPD_CAPS(pd, MTK_SCPD_STAGGER_POWER_ACK)) {
+			pd->genpd.dev_ops.start = scpsys_start_device;
+			pd->genpd.dev_ops.stop = scpsys_stop_device;
+			pd->genpd.attach_dev = scpsys_attach_device;
+		}
 	} else {
 		pd->genpd.power_off = scpsys_hwv_power_off;
 		pd->genpd.power_on = scpsys_hwv_power_on;
@@ -1294,6 +1439,9 @@ static const struct of_device_id scpsys_of_match[] = {
 		.data = &mt6858_scpsys_data,
 	},
 	{
+		.compatible = "mediatek,mt6877-power-controller",
+		.data = &mt6877_scpsys_data,
+	}, {
 		.compatible = "mediatek,mt6893-power-controller",
 		.data = &mt6893_scpsys_data,
 	},
