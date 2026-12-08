@@ -55,6 +55,33 @@ static u32 mtk_r32(struct mtk_pinctrl *pctl, u8 i, u32 reg)
 	return readl_relaxed(pctl->base[i] + reg);
 }
 
+/* MT6877 register aliases update only the requested pin fields. */
+#define MTK_FIELD_SET	0x4
+#define MTK_FIELD_CLEAR	0x8
+#define MTK_MODE_WRITE	0xc
+#define MTK_MODE_WRITE_ENABLE BIT(3)
+
+static void mtk_hw_set_value_race_free(struct mtk_pinctrl *hw,
+				      const struct mtk_pin_field *pf,
+				      int field, u32 value)
+{
+	u32 clear;
+
+	if (field == PINCTRL_PIN_REG_MODE) {
+		mtk_w32(hw, pf->index, pf->offset + MTK_MODE_WRITE,
+			(value | MTK_MODE_WRITE_ENABLE) << pf->bitpos);
+		return;
+	}
+
+	clear = pf->mask & ~value;
+	if (value)
+		mtk_w32(hw, pf->index, pf->offset + MTK_FIELD_SET,
+			value << pf->bitpos);
+	if (clear)
+		mtk_w32(hw, pf->index, pf->offset + MTK_FIELD_CLEAR,
+			clear << pf->bitpos);
+}
+
 void mtk_rmw(struct mtk_pinctrl *pctl, u8 i, u32 reg, u32 mask, u32 set)
 {
 	u32 val;
@@ -204,11 +231,13 @@ int mtk_hw_set_value(struct mtk_pinctrl *hw, const struct mtk_pin_desc *desc,
 	if (value < 0 || value > pf.mask)
 		return -EINVAL;
 
-	if (!pf.next)
+	if (pf.next)
+		mtk_hw_write_cross_field(hw, &pf, value);
+	else if (hw->soc->race_free_access)
+		mtk_hw_set_value_race_free(hw, &pf, field, value);
+	else
 		mtk_rmw(hw, pf.index, pf.offset, pf.mask << pf.bitpos,
 			(value & pf.mask) << pf.bitpos);
-	else
-		mtk_hw_write_cross_field(hw, &pf, value);
 
 	return 0;
 }
