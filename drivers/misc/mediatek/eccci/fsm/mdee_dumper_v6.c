@@ -9,7 +9,9 @@
 #if IS_ENABLED(CONFIG_MTK_AEE_FEATURE)
 #include <mt-plat/aee.h>
 #endif
+#if IS_ENABLED(CONFIG_MTK_EMI)
 #include <soc/mediatek/emi.h>
+#endif
 #if IS_ENABLED(CONFIG_MTK_EMI)
 #include <soc/mediatek/smpu.h>
 #endif

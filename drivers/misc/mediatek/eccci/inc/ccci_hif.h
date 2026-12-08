@@ -51,7 +51,7 @@ void *ccci_hif_fill_rt_header(unsigned char hif_id, int packet_size,
 	unsigned int tx_ch, unsigned int txqno);
 int ccci_hif_set_wakeup_src(unsigned char hif_id, int value);
 void ccci_hif_md_exception(unsigned int hif_flag, unsigned char stage);
-int ccci_hif_state_notification(unsigned char state);
+int ccci_hif_state_notification(unsigned char state, unsigned int hif_mask);
 void ccci_hif_resume(unsigned int hif_flag);
 void ccci_hif_suspend(unsigned int hif_flag);
 int ccci_hif_send_data(unsigned char hif_id, int tx_qno);

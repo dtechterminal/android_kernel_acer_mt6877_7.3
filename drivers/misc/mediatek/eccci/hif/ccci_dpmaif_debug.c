@@ -3,6 +3,7 @@
  * Copyright (C) 2016 MediaTek Inc.
  */
 
+#include <linux/vmalloc.h>
 #include <linux/poll.h>
 #include <linux/proc_fs.h>
 

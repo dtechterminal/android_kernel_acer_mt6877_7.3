@@ -22,6 +22,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/cma.h>
+#include <linux/dma-map-ops.h>
 #include <linux/errno.h>
 #include <linux/dma-map-ops.h>
 #ifdef RX_PAGE_POOL
@@ -234,14 +235,14 @@ void ccci_dpmaif_cma_mem_alloc(unsigned int index)
 {
 	struct page *pages;
 
-	if (!dpmaif_ctl->dev->cma_area) {
+	if (!dev_get_cma_area(dpmaif_ctl->dev)) {
 		CCCI_ERROR_LOG(0, TAG, "[%s] cma_area == NULL\n", __func__);
 		return;
 	}
 
 	resv_skb_mem[index].pool_page_num = min(rmem->size/PAGE_SIZE/POOL_NUMBER,
 			(unsigned long long)MAX_POOL_SIZE);
-	pages = cma_alloc(dpmaif_ctl->dev->cma_area, resv_skb_mem[index].pool_page_num,
+	pages = cma_alloc(dev_get_cma_area(dpmaif_ctl->dev), resv_skb_mem[index].pool_page_num,
 			0, false);
 
 	if (pages) {

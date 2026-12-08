@@ -974,7 +974,7 @@ static int md_cd_power_off(struct ccci_modem *md, unsigned int timeout)
 	if (md_uses_power_gate_clock(&md->plat_dev->dev))
 		clk_disable_unprepare(clk_table[0].clk_ref);
 	else
-		ret = pm_runtime_put_sync(&md->plat_dev->dev);
+		ret = pm_runtime_put_sync_suspend(&md->plat_dev->dev);
 
 	CCCI_BOOTUP_LOG(0, TAG,
 		"[POWER OFF] MD MTCMOS OFF end: ret = %d\n", ret);
@@ -1845,7 +1845,7 @@ static int md_cd_power_on(struct ccci_modem *md)
 	if (md_uses_power_gate_clock(&md->plat_dev->dev))
 		ret = clk_prepare_enable(clk_table[0].clk_ref);
 	else
-		ret = pm_runtime_get_sync(&md->plat_dev->dev);
+		ret = pm_runtime_resume_and_get(&md->plat_dev->dev);
 	CCCI_BOOTUP_LOG(0, TAG,
 		"[POWER ON] MD MTCMOS ON end: ret = %d\n", ret);
 	CCCI_NORMAL_LOG(0, TAG,
@@ -2158,20 +2158,28 @@ static int md_cd_get_modem_hw_info(struct platform_device *dev_ptr,
 		CCCI_NORMAL_LOG(0, TAG, "[POWER ON] skip dummy clk enable for md gen93\n");
 		return 0;
 	}
+	if (ccci_m3lite_fixture(&dev_ptr->dev))
+		return 0;
+
 	/* used to match mtcmos ref count for symmetrical on-off */
 	if (md_uses_power_gate_clock(&dev_ptr->dev)) {
 		ret = clk_prepare_enable(clk_table[0].clk_ref);
 		CCCI_NORMAL_LOG(0, TAG,
 			"[POWER ON] dummy: clk: MD MTCMOS ON %d\n", ret);
 	} else {
+		if (!dev_ptr->dev.pm_domain)
+			return dev_err_probe(&dev_ptr->dev, -EPROBE_DEFER,
+					     "no MD1 power domain\n");
 		pm_runtime_enable(&dev_ptr->dev);
 		dev_pm_syscore_device(&dev_ptr->dev, true);
-		retval = pm_runtime_get_sync(&dev_ptr->dev);
-		CCCI_NORMAL_LOG(0, TAG,
-			"[POWER ON] dummy: pm: MD MTCMOS ON %d\n", retval);
+		ret = pm_runtime_resume_and_get(&dev_ptr->dev);
+		if (ret) {
+			dev_pm_syscore_device(&dev_ptr->dev, false);
+			pm_runtime_disable(&dev_ptr->dev);
+		}
 	}
 
-	return 0;
+	return ret;
 }
 
 unsigned int ccci_get_ap_plat(void)
@@ -2179,10 +2187,9 @@ unsigned int ccci_get_ap_plat(void)
 	return ap_plat_info;
 }
 
-static int ccci_modem_remove(struct platform_device *dev)
+static void ccci_modem_remove(struct platform_device *dev)
 {
 	ccci_remove_spm_resource();
-	return 0;
 }
 
 static void ccci_modem_shutdown(struct platform_device *dev)
@@ -2264,6 +2271,15 @@ static int ccci_modem_probe(struct platform_device *plat_dev)
 #endif
 	ret = ccci_modem_init_common(plat_dev, &dev_cfg, md_hw);
 	if (ret < 0) {
+		if (!ccci_m3lite_fixture(&plat_dev->dev)) {
+			if (md_uses_power_gate_clock(&plat_dev->dev))
+				clk_disable_unprepare(clk_table[0].clk_ref);
+			else if (pm_runtime_enabled(&plat_dev->dev)) {
+				pm_runtime_put_sync_suspend(&plat_dev->dev);
+				dev_pm_syscore_device(&plat_dev->dev, false);
+				pm_runtime_disable(&plat_dev->dev);
+			}
+		}
 		kfree(md_hw);
 	}
 	time_total = sched_clock() - time_total;
@@ -2296,6 +2312,7 @@ static struct platform_driver ccci_modem_driver = {
 
 	.driver = {
 		   .name = "driver_modem",
+		   .suppress_bind_attrs = true,
 #if IS_ENABLED(CONFIG_OF)
 		   .of_match_table = ccci_modem_of_ids,
 #endif

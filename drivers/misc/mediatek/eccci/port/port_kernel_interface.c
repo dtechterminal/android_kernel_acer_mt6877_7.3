@@ -8,7 +8,9 @@
 #include <linux/of_fdt.h>
 #include <linux/mutex.h>
 
+#if IS_ENABLED(CONFIG_MTK_SLBC)
 #include "slbc_ops.h"
+#endif
 #include "mt-plat/mtk_ccci_common.h"
 #include "ccci_debug.h"
 #include "port_kernel_interface.h"

@@ -115,55 +115,56 @@ struct _modem_info {
 static int lk_load_img_err_no;
 
 static void __iomem *s_g_lk_inf_base;
-static phys_addr_t s_g_tag_phy_addr;
 static unsigned int s_g_tag_cnt;
 /* Note, this for tag info solution version */
 static unsigned int s_g_lk_info_tag_version;
 
 
-int lk_tag_inf_parsing_to_args_table(void)
+static int __init lk_tag_inf_parsing_to_args_table(void)
 {
-	unsigned int i;
-
-	/* For strcmp/strncmp should not be used on device memory,
-	 * so prepare a temp buffer.
-	 */
-	char tag_name[64];
-	unsigned int data_offset = 0;
-	unsigned int data_size = 0;
-	unsigned int next_tag_offset = 0;
-	unsigned char *tmp_buf = NULL;
-	char *curr = NULL;
-	union u_tag {
+	union {
 		struct _ccci_tag v1;
 		struct _ccci_tag_v2 v2;
-	} tag = {0};
+	} tag;
+	bool v2 = s_g_lk_info_tag_version >= CCCI_LK_INFO_VER_V2;
+	unsigned int tag_size = v2 ? sizeof(tag.v2) : sizeof(tag.v1);
+	unsigned int offset = 0;
+	unsigned int i;
 
-	if (s_g_lk_inf_base == NULL) {
-		CCCI_UTIL_INF_MSG("%s: s_g_lk_inf_base NULL\n", __func__);
-		return -1;
-	}
+	if (!s_g_lk_inf_base || !s_g_tag_cnt ||
+	    s_g_tag_cnt > s_g_tag_inf_size / tag_size)
+		return -EINVAL;
 
-	curr = (char *)s_g_lk_inf_base;
 	for (i = 0; i < s_g_tag_cnt; i++) {
-		memcpy_fromio(&tag, curr, sizeof(union u_tag));
-		if (s_g_lk_info_tag_version >= CCCI_LK_INFO_VER_V2) {
-			scnprintf(tag_name, 64, "%s", tag.v2.tag_name);
+		unsigned int name_size = v2 ? sizeof(tag.v2.tag_name) :
+					      sizeof(tag.v1.tag_name);
+		const char *name;
+		unsigned int data_offset, data_size, next_offset;
+
+		if (offset > s_g_tag_inf_size - tag_size)
+			return -EINVAL;
+		memcpy_fromio(&tag, s_g_lk_inf_base + offset, tag_size);
+		if (v2) {
+			name = tag.v2.tag_name;
 			data_offset = tag.v2.data_offset;
 			data_size = tag.v2.data_size;
-			next_tag_offset = tag.v2.next_tag_offset;
+			next_offset = tag.v2.next_tag_offset;
 		} else {
-			scnprintf(tag_name, 64, "%s", tag.v1.tag_name);
+			name = tag.v1.tag_name;
 			data_offset = tag.v1.data_offset;
 			data_size = tag.v1.data_size;
-			next_tag_offset = tag.v1.next_tag_offset;
+			next_offset = tag.v1.next_tag_offset;
 		}
 
-		tmp_buf = (unsigned char *)(s_g_lk_inf_base + data_offset);
-
-		mtk_ccci_add_new_args((const char *)tag_name, tmp_buf, data_size, FROM_LK_TAG);
-
-		curr = (char *)(s_g_lk_inf_base + next_tag_offset);
+		if (strnlen(name, name_size) == name_size ||
+		    data_offset > s_g_tag_inf_size ||
+		    data_size > s_g_tag_inf_size - data_offset ||
+		    (i + 1 < s_g_tag_cnt && next_offset <= offset))
+			return -EINVAL;
+		mtk_ccci_add_new_args(name,
+				     (void __force *)(s_g_lk_inf_base + data_offset),
+				     data_size, FROM_LK_TAG);
+		offset = next_offset;
 	}
 
 	return 0;
@@ -505,9 +506,14 @@ static void md_mem_info_parsing(void)
 		return;
 	}
 
-	if (mtk_ccci_find_args_val("hdr_tbl_inf", (unsigned char *)&md_inf,
-				sizeof(struct _modem_info)) < 0)
-		CCCI_UTIL_INF_MSG("[hdr_tbl_inf] get fail, will pasing invalid data\n");
+	if (md_num < 1 ||
+	    mtk_ccci_find_args_val("hdr_tbl_inf", (unsigned char *)&md_inf,
+				  sizeof(md_inf)) != sizeof(md_inf) ||
+	    md_inf.md_id != MD_SYS1 || !md_inf.size || !md_inf.base_addr) {
+		CCCI_UTIL_ERR_MSG("missing or invalid MD1 image layout\n");
+		s_g_lk_load_img_status |= LK_LOAD_MD_ERR_NO_MD_LOAD;
+		return;
+	}
 
 	/* MD ROM and RW part */
 #ifdef LK_LOAD_MD_INFO_DEBUG_EN
@@ -641,7 +647,7 @@ static void md_chk_hdr_info_parse(void)
 	}
 }
 
-static void lk_info_parsing_v1(unsigned int *raw_ptr)
+static void lk_info_parsing_v1(const void *raw_ptr)
 {
 	struct _ccci_lk_info lk_inf;
 
@@ -679,7 +685,7 @@ static void lk_info_parsing_v1(unsigned int *raw_ptr)
 	}
 }
 
-static int lk_info_parsing_v2(unsigned int *raw_ptr)
+static int lk_info_parsing_v2(const void *raw_ptr)
 {
 	struct _ccci_lk_info_v2 lk_inf;
 
@@ -715,7 +721,6 @@ static int lk_info_parsing_v2(unsigned int *raw_ptr)
 		return -1;
 	}
 
-	s_g_tag_phy_addr = (phys_addr_t)lk_inf.lk_info_base_addr;
 	s_g_lk_info_tag_version = (unsigned int)lk_inf.lk_info_version;
 	s_g_tag_cnt = (unsigned int)lk_inf.lk_info_tag_num;
 
@@ -801,40 +806,59 @@ static void dump_retrieve_info(void)
 
 static int __init collect_lk_boot_arguments(void)
 {
-	/* Device tree method */
-	struct device_node *node = NULL;
-//	int ret;
-	unsigned int *raw_ptr;
+	struct device_node *node;
+	const void *raw;
+	int len;
 
+	/* Acer LK uses /chosen, while newer firmware can use the modem node. */
+	node = of_find_node_by_path("/chosen");
+	if (!node)
+		node = of_find_node_by_path("/chosen@0");
+	if (!node)
+		goto modem_node;
+
+	raw = of_get_property(node, "ccci,modem_info_v2", &len);
+	if (!raw)
+		raw = of_get_property(node, "ccci,modem_info", &len);
+	if (raw)
+		goto parse;
+	of_node_put(node);
+
+modem_node:
 	node = of_find_compatible_node(NULL, NULL, "mediatek,mddriver");
-	if (!node) {
-		CCCI_UTIL_INF_MSG("device node no mediatek,mddriver node\n");
-		return -1;
+	if (!node)
+		return -ENOENT;
+	raw = of_get_property(node, "ccci,modem_info_v2", &len);
+	if (!raw)
+		raw = of_get_property(node, "ccci,modem_info", &len);
+	if (!raw) {
+		of_node_put(node);
+		return -ENOENT;
 	}
 
-	raw_ptr = (unsigned int *)of_get_property(node, "ccci,modem_info_v2",
-			NULL);
-	if (raw_ptr != NULL) {
-		if (lk_info_parsing_v2(raw_ptr) == 1) /* No md enabled in LK */
+parse:
+	s_g_lk_load_img_status |= LK_LOAD_MD_EN;
+	if (raw == of_get_property(node, "ccci,modem_info_v2", NULL)) {
+		if (len < sizeof(struct _ccci_lk_info_v2))
+			goto bad_property;
+		if (lk_info_parsing_v2(raw) != 0) {
+			of_node_put(node);
 			return 0;
-		goto _common_process;
+		}
+	} else {
+		if (len < sizeof(struct _ccci_lk_info))
+			goto bad_property;
+		lk_info_parsing_v1(raw);
+	}
+	of_node_put(node);
+
+	if (lk_tag_inf_parsing_to_args_table()) {
+		s_g_lk_load_img_status |= LK_LOAD_MD_ERR_LK_INFO_FAIL;
+		s_g_md_usage_case &= ~BIT(MD_SYS1);
+		return 0;
 	}
 
-	CCCI_UTIL_INF_MSG("ccci,modem_info_v2 not found, try v1\n");
-	raw_ptr = (unsigned int *)of_get_property(node, "ccci,modem_info",
-			NULL);
-	if (raw_ptr != NULL) {
-		lk_info_parsing_v1(raw_ptr);
-		goto _common_process;
-	}
-
-	CCCI_UTIL_INF_MSG("ccci,modem_info_v1 still not found, using v0!!!\n");
-	return -1;
-
-_common_process:
-	s_g_md_usage_case |= (1 << MD_SYS1);
-
-	lk_tag_inf_parsing_to_args_table();
+	s_g_md_usage_case |= BIT(MD_SYS1);
 	mtk_ccci_dump_md_mem_layout();
 	mtk_ccci_md_smem_layout_init();
 	md_mem_info_parsing();
@@ -843,25 +867,15 @@ _common_process:
 	share_memory_info_parsing();
 	verify_md_enable_setting();
 
-	s_g_lk_load_img_status |= LK_LOAD_MD_EN;
-
-	if (s_g_lk_inf_base && s_g_lk_info_tag_version < 3) {
-		/* clear memory to zero that used by tag info. */
-		memset_io(s_g_lk_inf_base, 0, s_g_tag_inf_size);
+	/* The argument table owns copies of the tags. Keep LK's reservation. */
+	if (s_g_lk_inf_base && s_g_lk_info_tag_version < 3)
 		iounmap(s_g_lk_inf_base);
-	} else if (s_g_lk_info_tag_version >= 3) {
-/*		if (!pfn_valid(__phys_to_pfn(s_g_tag_phy_addr))) {
-			iounmap(s_g_lk_inf_base);
-		} else {
-			vunmap(s_g_lk_inf_base);
-			ret = free_reserved_memory_ccci(s_g_tag_phy_addr,
-				s_g_tag_phy_addr + MAX_LK_INFO_SIZE);
-			CCCI_UTIL_INF_MSG(
-				"unmap && free reserved tag result=%d\n", ret);
-		}
-*/
-	}
+	return 0;
 
+bad_property:
+	of_node_put(node);
+	s_g_lk_load_img_status |= LK_LOAD_MD_ERR_LK_INFO_FAIL;
+	s_g_md_usage_case &= ~BIT(MD_SYS1);
 	return 0;
 }
 
@@ -1154,8 +1168,12 @@ static void cal_md_settings(void)
 	 * for ECCCI: ROM+RAM size will be align to 1M,
 	 * and share memory is 2K, 1M alignment is also 2K alignment.
 	 */
-	md_resv_mem_size = round_up(md_resv_size_list - md_resv_smem_size,
-			get_md_smem_align());
+	if (!md_resv_smem_size || md_resv_smem_size >= md_resv_size_list ||
+	    !IS_ALIGNED(md_resv_size_list - md_resv_smem_size, get_md_smem_align())) {
+		s_g_md_usage_case &= ~BIT(MD_SYS1);
+		return;
+	}
+	md_resv_mem_size = md_resv_size_list - md_resv_smem_size;
 
 	md_resv_smem_addr = md_resv_mem_list + md_resv_mem_size;
 
@@ -1253,13 +1271,17 @@ void ccci_md_mem_reserve(void)
 #ifdef CONFIG_OF_RESERVED_MEM
 #define CCCI_MD1_MEM_RESERVED_KEY "mediatek,reserve-memory-ccci_md1"
 
-int ccci_reserve_mem_of_init(struct reserved_mem *rmem)
+static int __init ccci_reserve_mem_of_init(unsigned long node,
+					   struct reserved_mem *rmem)
 {
 	phys_addr_t rptr = 0;
 	unsigned int rsize = 0;
 
 	rptr = rmem->base;
-	rsize = (unsigned int)rmem->size;
+	if (!rmem->size || rmem->size > UINT_MAX ||
+	    !IS_ALIGNED(rptr, CCCI_MEM_ALIGN))
+		return -EINVAL;
+	rsize = rmem->size;
 
 	CCCI_UTIL_INF_MSG("reserve_mem_of_init, rptr=0x%pa, rsize=0x%x\n",
 			&rptr, rsize);
@@ -1269,8 +1291,12 @@ int ccci_reserve_mem_of_init(struct reserved_mem *rmem)
 	return 0;
 }
 
-RESERVEDMEM_OF_DECLARE(ccci_reserve_mem_md1_init,
-	CCCI_MD1_MEM_RESERVED_KEY, ccci_reserve_mem_of_init);
+static const struct reserved_mem_ops ccci_reserved_mem_ops = {
+	.node_init = ccci_reserve_mem_of_init,
+};
+
+RESERVEDMEM_OF_DECLARE(ccci_reserve_mem_md1, CCCI_MD1_MEM_RESERVED_KEY,
+		       &ccci_reserved_mem_ops);
 
 #endif
 

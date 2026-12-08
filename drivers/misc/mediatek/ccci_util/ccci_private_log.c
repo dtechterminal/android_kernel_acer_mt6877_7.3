@@ -909,7 +909,7 @@ static void ccci_dump_buffer_init(void)
  *it should not use mrdump_mini_add_misc() directly
  *instead of it, it should fill pa explicitly
  */
-#ifdef MTK_TC10_FEATURE_DUMP_BUF_FROM_DT
+#if defined(MTK_TC10_FEATURE_DUMP_BUF_FROM_DT) && IS_ENABLED(CONFIG_MTK_AEE_IPANIC)
 	if (reg_dump_ctlb[0].buf_pa)
 		mrdump_mini_add_extra_file((unsigned long)reg_dump_ctlb[0].buffer,
 			(unsigned long)reg_dump_ctlb[0].buf_pa,

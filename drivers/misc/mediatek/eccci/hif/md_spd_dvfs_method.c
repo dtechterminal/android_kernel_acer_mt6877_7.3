@@ -24,7 +24,6 @@
 #include <linux/pm_qos.h>
 #include <linux/cpufreq.h>
 #include <linux/interconnect.h>
-#include <mt-plat/dvfsrc-exp.h>
 #include <linux/of.h>
 
 #include "net_speed.h"
@@ -398,7 +397,6 @@ static inline void apply_qos_rps(void)
 	}
 	pr_info("ccci: spd: rps val:0x%x[dl:0x%x -- ul:0x%x]<%d>\n",
 			s_rps, dl_rps, ul_rps, case_type);
-	set_ccmni_rps(s_rps);
 }
 
 static inline void apply_qos_isr(void)

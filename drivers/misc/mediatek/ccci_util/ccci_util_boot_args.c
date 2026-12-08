@@ -94,10 +94,7 @@ int mtk_ccci_find_args_val(const char key[], unsigned char o_val[], unsigned int
 		return -1;
 	}
 
-	if (s_args_tbl[idx].source == FROM_LK_TAG)
-		memcpy_fromio(o_val, s_args_tbl[idx].pdata, s_args_tbl[idx].val_size);
-	else
-		memcpy(o_val, s_args_tbl[idx].pdata, s_args_tbl[idx].val_size);
+	memcpy(o_val, s_args_tbl[idx].pdata, s_args_tbl[idx].val_size);
 
 	return (int)s_args_tbl[idx].val_size;
 }
@@ -123,7 +120,7 @@ int mtk_ccci_add_new_args(const char key[], unsigned char val[],
 		pr_info("ccci: %s(line:%d): Key size is too big\n", __func__, __LINE__);
 		return -1;
 	}
-	if (!val) {
+	if (!val || !val_size || s_args_num >= ARRAY_SIZE(s_args_tbl)) {
 		pr_info("ccci: %s(line:%d): Val is NULL\n", __func__, __LINE__);
 		return -1;
 	}
@@ -135,10 +132,15 @@ int mtk_ccci_add_new_args(const char key[], unsigned char val[],
 	}
 
 	if (source == FROM_LK_TAG) {
+		unsigned char *copy = kmalloc(val_size, GFP_KERNEL);
+
+		if (!copy)
+			return -ENOMEM;
+		memcpy_fromio(copy, (const void __iomem __force *)val, val_size);
 		memcpy(s_args_tbl[s_args_num].key, key, key_size);
 		s_args_tbl[s_args_num].key_size = key_size;
 		s_args_tbl[s_args_num].val_size = val_size;
-		s_args_tbl[s_args_num].pdata = val;
+		s_args_tbl[s_args_num].pdata = copy;
 		s_args_tbl[s_args_num].source = source;
 
 		s_args_num++;
@@ -151,7 +153,8 @@ int mtk_ccci_add_new_args(const char key[], unsigned char val[],
 		return -1;
 	}
 
-	if (val_size > s_curr_buf_free) {
+	align_sz = ALIGN(val_size, 8);
+	if (align_sz > s_curr_buf_free) {
 		s_curr_buf_idx++;
 		if (s_curr_buf_idx >= ARGS_KEY_VAL_BUF_NUM) {
 			pr_info("ccci: %s(line:%d): buff number is %d\n",
@@ -173,12 +176,8 @@ int mtk_ccci_add_new_args(const char key[], unsigned char val[],
 	s_args_tbl[s_args_num].source = source;
 
 	s_args_num++;
-	align_sz = (val_size + 8) & (~7);
-	s_curr_ptr += val_size + align_sz;
-	if (s_curr_buf_free > (val_size + align_sz))
-		s_curr_buf_free = s_curr_buf_free - val_size - align_sz;
-	else
-		s_curr_buf_free = 0;
+	s_curr_ptr += align_sz;
+	s_curr_buf_free -= align_sz;
 
 	return (int)val_size;
 }

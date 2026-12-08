@@ -6,7 +6,9 @@
 #include "ccci_fsm_internal.h"
 #include "modem_sys.h"
 #include "md_sys1_platform.h"
+#if IS_ENABLED(CONFIG_MTK_EMI)
 #include <soc/mediatek/emi.h>
+#endif
 #if IS_ENABLED(CONFIG_MTK_AEE_FEATURE)
 #include <mt-plat/aee.h>
 #endif

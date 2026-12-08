@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config MTK_ECCCI_DRIVER
+	bool "MediaTek MT6877 modem interface (CCCI)"
+	depends on ARCH_MEDIATEK && ARM64 && OF_RESERVED_MEM
+	depends on MTK_SCPSYS_PM_DOMAINS
+	depends on NET && INET && SYSFS && PROC_FS
+	select PAGE_POOL
+	select IIO
+	select MEDIATEK_MT6577_AUXADC
+	select CRC_CCITT
+	select ZLIB_DEFLATE
+	select ZLIB_INFLATE
+	help
+	  Enable the MediaTek modem control, shared memory and packet data
+	  interfaces and the ccmni network devices for MT6877.
+
+config MTK_ECCCI_M3LITE_FIXTURE
+	bool "Synthetic MT6877 modem handshake for m3lite"
+	depends on MTK_ECCCI_DRIVER
+	help
+	  Inject a test peer's control messages when the m3lite modem node
+	  requests it. This replaces secure-world and modem startup in the
+	  emulator. Leave disabled for device builds.

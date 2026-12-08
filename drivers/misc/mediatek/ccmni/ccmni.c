@@ -46,7 +46,6 @@
 #include "ccmni.h"
 #include "ccci_debug.h"
 #include "ccci_core.h"
-#include "rps_perf.h"
 #if defined(CCMNI_MET_DEBUG)
 #include <mt-plat/met_drv.h>
 #endif
@@ -160,21 +159,7 @@ void ccmni_set_init_rps(unsigned long rps_value)
 }
 EXPORT_SYMBOL(ccmni_set_init_rps);
 
-void set_ccmni_rps(unsigned long value)
-{
-	int i = 0;
 
-	if (ccmni_ctl_blk == NULL) {
-		pr_info("%s: invalid ctlb\n", __func__);
-		return;
-	}
-
-	for (i = 0; i < CCMNI_INTERFACE_NUM; i++) {
-		if (ccmni_ctl_blk->ccmni_inst[i])
-			set_rps_map(ccmni_ctl_blk->ccmni_inst[i]->dev->_rx, value);
-	}
-}
-EXPORT_SYMBOL(set_ccmni_rps);
 
 void ccmni_set_cur_speed(u64 cur_dl_speed)
 {
@@ -276,24 +261,6 @@ static int is_skb_gro(struct sk_buff *skb)
 	}
 
 	return 0;
-}
-
-static inline unsigned int napi_gro_list_flush(struct ccmni_instance *ccmni)
-{
-	struct napi_struct *napi;
-	unsigned int rx_count;
-
-	napi = ccmni->napi;
-	rx_count = napi->rx_count;
-
-	napi_gro_flush(napi, false);
-	if (napi->rx_count) {
-		netif_receive_skb_list(&napi->rx_list);
-		INIT_LIST_HEAD(&napi->rx_list);
-		napi->rx_count = 0;
-	}
-
-	return rx_count;
 }
 
 #endif
@@ -434,89 +401,45 @@ static u16 ccmni_select_queue(struct net_device *dev, struct sk_buff *skb,
 	return ret;
 }
 
-static int recv_from_rx_list(struct sk_buff_head *rx_list, unsigned int ccmni_idx)
+#define CCMNI_RX_QUEUE_LIMIT 1024
+
+static void ccmni_data_handle_list(bool up, unsigned int index)
 {
-	unsigned long flags;
-	struct sk_buff *skb = NULL;
+	struct ccmni_instance *ccmni = ccmni_ctl_blk->ccmni_inst[index];
 
-	spin_lock_irqsave(&rx_list->lock, flags);
-	skb = __skb_dequeue(rx_list);
-	if (skb == NULL) {
-		spin_unlock_irqrestore(&rx_list->lock, flags);
-		return 0;
-	}
-	spin_unlock_irqrestore(&rx_list->lock, flags);
-
-	return ccmni_rx_callback(ccmni_idx, skb, NULL);
+	atomic_set(&ccmni->is_up, up);
+	if (up)
+		napi_schedule(ccmni->napi);
 }
 
-static void ccmni_data_handle_list(int status, unsigned int ccmni_idx)
+static int ccmni_queue_recv_skb(unsigned int index, struct sk_buff *skb)
 {
+	struct ccmni_instance *ccmni;
 	unsigned long flags;
-	struct sk_buff *skb = NULL;
-	struct ccmni_instance *ccmni = NULL;
-	int ret = 0;
 
-	ccmni = ccmni_ctl_blk->ccmni_inst[ccmni_idx];
+	if (unlikely(index >= CCMNI_INTERFACE_NUM || !ccmni_ctl_blk))
+		goto drop;
 
-	if (status) {
-		atomic_set(&ccmni->is_up, 1);
-		while (!skb_queue_empty(&ccmni->rx_list))
-			ret += recv_from_rx_list(&ccmni->rx_list, ccmni_idx);
+	ccmni = READ_ONCE(ccmni_ctl_blk->ccmni_inst[index]);
+	if (unlikely(!ccmni))
+		goto drop;
 
-		if (ret) {
-			spin_lock_bh(ccmni->spinlock);
-			ret = napi_gro_list_flush(ccmni);
-			spin_unlock_bh(ccmni->spinlock);
-		}
-	} else {
-		atomic_set(&ccmni->is_up, 0);
-		spin_lock_irqsave(&ccmni->rx_list.lock, flags);
-		while ((skb = __skb_dequeue(&ccmni->rx_list))
-			!= NULL)
-			dev_kfree_skb_any(skb);
+	spin_lock_irqsave(&ccmni->rx_list.lock, flags);
+	if (unlikely(skb_queue_len(&ccmni->rx_list) >= CCMNI_RX_QUEUE_LIMIT)) {
 		spin_unlock_irqrestore(&ccmni->rx_list.lock, flags);
+		dev_core_stats_rx_dropped_inc(ccmni->dev);
+		goto drop;
 	}
-}
+	__skb_queue_tail(&ccmni->rx_list, skb);
+	spin_unlock_irqrestore(&ccmni->rx_list.lock, flags);
 
-static int ccmni_queue_recv_skb(unsigned int ccmni_idx, struct sk_buff *skb)
-{
-	unsigned long flags;
-	int ret = 0;
-	struct ccmni_instance *ccmni = NULL;
+	if (atomic_read(&ccmni->is_up))
+		napi_schedule(ccmni->napi);
+	return 1;
 
-	if (unlikely(ccmni_idx >= CCMNI_INTERFACE_NUM || ccmni_ctl_blk == NULL)) {
-		pr_info("invalid CCMNI%d  or ccmni_ctl_blk\n", ccmni_idx);
-		dev_kfree_skb_any(skb);
-		return ret;
-	}
-
-	ccmni = ccmni_ctl_blk->ccmni_inst[ccmni_idx];
-	if (ccmni == NULL) {
-		dev_kfree_skb_any(skb);
-		return ret;
-	}
-
-	if (atomic_read(&ccmni->is_up)) {
-		while (!skb_queue_empty(&ccmni->rx_list))
-			ret += recv_from_rx_list(&ccmni->rx_list, ccmni_idx);
-
-		if (ret) {
-			spin_lock_bh(ccmni->spinlock);
-			ret = napi_gro_list_flush(ccmni);
-			spin_unlock_bh(ccmni->spinlock);
-		}
-		/*The packet may be out of order when ccmni is up at the*/
-		/* same time, it will be correctly handled by TCP stack.*/
-		ret += ccmni_rx_callback(ccmni_idx, skb, NULL);
-	} else {
-
-		spin_lock_irqsave(&ccmni->rx_list.lock, flags);
-		__skb_queue_tail(&ccmni->rx_list, skb);
-		spin_unlock_irqrestore(&ccmni->rx_list.lock, flags);
-	}
-
-	return ret;
+drop:
+	dev_kfree_skb_any(skb);
+	return 0;
 }
 
 static int ccmni_open(struct net_device *dev)
@@ -535,10 +458,7 @@ static int ccmni_open(struct net_device *dev)
 
 	netif_tx_start_all_queues(dev);
 
-	if (unlikely(ccmni_ctl_blk->ccci_cfg->md_ability & MODEM_CAP_NAPI)) {
-		napi_enable(ccmni->napi);
-		napi_schedule(ccmni->napi);
-	}
+	napi_enable(ccmni->napi);
 
 	atomic_inc(&ccmni->usage);
 	ccmni_tmp = ccmni_ctl_blk->ccmni_inst[ccmni->index];
@@ -546,10 +466,6 @@ static int ccmni_open(struct net_device *dev)
 		usage_cnt = atomic_read(&ccmni->usage);
 		atomic_set(&ccmni_tmp->usage, usage_cnt);
 	}
-	if (g_init_rps_value)
-		set_rps_map(dev->_rx, g_init_rps_value);
-	else
-		set_rps_map(dev->_rx, 0x0F);
 	queue_delayed_work(ccmni->worker,
 				&ccmni->pkt_queue_work,
 				msecs_to_jiffies(500));
@@ -576,8 +492,7 @@ static int ccmni_close(struct net_device *dev)
 		return -1;
 	}
 
-	cancel_delayed_work(&ccmni->pkt_queue_work);
-	flush_delayed_work(&ccmni->pkt_queue_work);
+	cancel_delayed_work_sync(&ccmni->pkt_queue_work);
 
 	atomic_dec(&ccmni->usage);
 	ccmni->net_type = 0;
@@ -593,10 +508,9 @@ static int ccmni_close(struct net_device *dev)
 
 	netif_tx_disable(dev);
 
-	if (unlikely(ccmni_ctl_blk->ccci_cfg->md_ability & MODEM_CAP_NAPI))
-		napi_disable(ccmni->napi);
-
 	ccmni_data_handle_list(DEV_CLOSE, ccmni->index);
+	napi_disable(ccmni->napi);
+	skb_queue_purge(&ccmni->rx_list);
 	netdev_info(dev, "%s_Close:cnt=(%d, %d)\n",
 		    dev->name, atomic_read(&ccmni->usage),
 		    atomic_read(&ccmni_tmp->usage));
@@ -621,10 +535,14 @@ static unsigned int ccmni_flush_dev_queue(unsigned int ccmni_idx)
 		return 0;
 	}
 
-	spin_lock_bh(ccmni->spinlock);
-	ccmni->rx_gro_cnt++;
-	ret = napi_gro_list_flush(ccmni);
-	spin_unlock_bh(ccmni->spinlock);
+	ret = 0;
+	if (atomic_read(&ccmni->is_up)) {
+		spin_lock_bh(ccmni->spinlock);
+		ccmni->rx_gro_cnt++;
+		spin_unlock_bh(ccmni->spinlock);
+		ret = skb_queue_len(&ccmni->rx_list);
+		napi_schedule(ccmni->napi);
+	}
 
 	return ret;
 }
@@ -1080,25 +998,17 @@ static const struct net_device_ops ccmni_netdev_ops = {
 
 static int ccmni_napi_poll(struct napi_struct *napi, int budget)
 {
-#ifdef ENABLE_WQ_GRO
-	return 0;
-#else
-	struct ccmni_instance *ccmni =
-		(struct ccmni_instance *)netdev_priv(napi->dev);
+	struct ccmni_instance *ccmni = netdev_priv(napi->dev);
+	struct sk_buff *skb;
+	int received = 0;
 
-	del_timer(ccmni->timer);
-	return 0;
-#endif
-}
-
-//static void ccmni_napi_poll_timeout(unsigned long data)
-static void ccmni_napi_poll_timeout(struct timer_list *t)
-{
-	//struct ccmni_instance *ccmni = (struct ccmni_instance *)data;
-	//struct ccmni_instance *ccmni = from_timer(ccmni, t, timer);
-
-	//netdev_dbg(dev,
-	//	"CCMNI%d lost NAPI polling\n", ccmni->index);
+	while (received < budget && (skb = skb_dequeue(&ccmni->rx_list))) {
+		ccmni_rx_callback(ccmni->index, skb, NULL);
+		received++;
+	}
+	if (received < budget)
+		napi_complete_done(napi, received);
+	return received;
 }
 
 static void get_queued_pkts(struct work_struct *work)
@@ -1107,10 +1017,6 @@ static void get_queued_pkts(struct work_struct *work)
 	struct ccmni_instance *ccmni =
 		container_of(dwork, struct ccmni_instance, pkt_queue_work);
 
-	if (unlikely(ccmni->index >= CCMNI_INTERFACE_NUM)) {
-		pr_info("invalid CCMNI%d when getting queued pkts\n", ccmni->index);
-		return;
-	}
 	ccmni_data_handle_list(DEV_OPEN, ccmni->index);
 }
 
@@ -1121,11 +1027,6 @@ static inline int ccmni_inst_init(struct ccmni_instance *ccmni, struct net_devic
 	ccmni->dev = dev;
 	ccmni->ctlb = ccmni_ctl_blk;
 
-	ccmni->timer = kzalloc(sizeof(struct timer_list), GFP_KERNEL);
-	if (ccmni->timer == NULL) {
-		netdev_err(dev, "%s kzalloc ccmni->timer fail\n", __func__);
-		return -1;
-	}
 	ccmni->spinlock = kzalloc(sizeof(spinlock_t), GFP_KERNEL);
 	if (ccmni->spinlock == NULL) {
 		netdev_err(dev, "%s kzalloc ccmni->spinlock fail\n", __func__);
@@ -1141,20 +1042,9 @@ static inline int ccmni_inst_init(struct ccmni_instance *ccmni, struct net_devic
 
 	ccmni->ack_prio_en = 1;
 
-	/* register napi device */
-	if (dev && (ccmni_ctl_blk->ccci_cfg->md_ability & MODEM_CAP_NAPI)) {
-		//init_timer(ccmni->timer);
-		//ccmni->timer->function = ccmni_napi_poll_timeout;
-		//ccmni->timer->data = (unsigned long)ccmni;
-		timer_setup(ccmni->timer, ccmni_napi_poll_timeout, 0);
-		netif_napi_add_weight(dev, ccmni->napi, ccmni_napi_poll,
-			ccmni_ctl_blk->ccci_cfg->napi_poll_weigh);
-	}
-#ifdef ENABLE_WQ_GRO
-	if (dev)
-		netif_napi_add_weight(dev, ccmni->napi, ccmni_napi_poll,
-			ccmni_ctl_blk->ccci_cfg->napi_poll_weigh);
-#endif
+	skb_queue_head_init(&ccmni->rx_list);
+	netif_napi_add_weight(dev, ccmni->napi, ccmni_napi_poll,
+			      ccmni_ctl_blk->ccci_cfg->napi_poll_weigh);
 
 	atomic_set(&ccmni->usage, 0);
 	spin_lock_init(ccmni->spinlock);
@@ -1184,7 +1074,6 @@ static void free_ccmni_alloc(struct net_device *dev)
 			netif_napi_del(ccmni->napi);
 		kfree(ccmni->napi);
 
-		kfree(ccmni->timer);
 		kfree(ccmni->spinlock);
 		kfree(ccmni->ch_hwq.spinlock_channel);
 		if (ccmni->worker)
@@ -1215,17 +1104,8 @@ static inline void ccmni_dev_init(struct net_device *dev)
 		dev->features |= NETIF_F_SG;
 		dev->hw_features |= NETIF_F_SG;
 	}
-	if (ccmni_ctl_blk->ccci_cfg->md_ability & MODEM_CAP_NAPI) {
-#ifdef ENABLE_NAPI_GRO
-		dev->features |= NETIF_F_GRO;
-		dev->hw_features |= NETIF_F_GRO;
-#endif
-	} else {
-#ifdef ENABLE_WQ_GRO
-		dev->features |= NETIF_F_GRO;
-		dev->hw_features |= NETIF_F_GRO;
-#endif
-	}
+	dev->features |= NETIF_F_GRO;
+	dev->hw_features |= NETIF_F_GRO;
 	/* check gro_list_prepare
 	 * when skb hasn't ethernet header,
 	 * GRO needs hard_header_len == 0.
@@ -1377,7 +1257,6 @@ static int ccmni_init(void)
 		ret = register_netdev(dev);
 		if (ret)
 			goto alloc_netdev_fail;
-		skb_queue_head_init(&ccmni->rx_list);
 	}
 
 	scnprintf(ctlb->wakelock_name, sizeof(ctlb->wakelock_name),
@@ -1499,25 +1378,10 @@ static int ccmni_rx_callback(unsigned int ccmni_idx, struct sk_buff *skb,
 #endif
 
 
-	if (likely(ccmni_ctl_blk->ccci_cfg->md_ability & MODEM_CAP_NAPI)) {
-#ifdef ENABLE_NAPI_GRO
+	if (is_skb_gro(skb))
 		napi_gro_receive(ccmni->napi, skb);
-#else
+	else
 		netif_receive_skb(skb);
-#endif
-	} else {
-#ifdef ENABLE_WQ_GRO
-		if (is_skb_gro(skb)) {
-			spin_lock_bh(ccmni->spinlock);
-			napi_gro_receive(ccmni->napi, skb);
-			spin_unlock_bh(ccmni->spinlock);
-		} else {
-			netif_rx(skb);
-		}
-#else
-		netif_rx(skb);
-#endif
-	}
 	dev->stats.rx_packets++;
 	dev->stats.rx_bytes += skb_len;
 

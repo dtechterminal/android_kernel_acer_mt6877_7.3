@@ -144,7 +144,6 @@ struct ccmni_instance {
 	/* use pointer to keep these items unique,
 	 * while switching between CCMNI instances
 	 */
-	struct timer_list  *timer;
 	struct net_device  *dev;
 	struct napi_struct *napi;
 	unsigned int       rx_seq_num;

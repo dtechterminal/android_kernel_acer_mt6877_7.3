@@ -438,22 +438,24 @@ void ccmni_md_state_notify(unsigned int state)
 		ccmni_ops.md_state_callback(ccmni_idx, state);
 }
 
-int ccci_hif_state_notification(unsigned char state)
+int ccci_hif_state_notification(unsigned char state, unsigned int hif_mask)
 {
 	int ret = 0;
 
 	switch (state) {
 	case BOOT_WAITING_FOR_HS1:
-		ccci_hif_start(CCIF_HIF_ID);
-		ccci_hif_start(DPMAIF_HIF_ID);
-
-		ccci_hif_late_init(1 << CLDMA_HIF_ID);
-		ccci_hif_set_clk_cg(1 << CLDMA_HIF_ID, 1);
-		ccci_hif_clear_all_queue(1 << CLDMA_HIF_ID, OUT);
-		ccci_hif_clear_all_queue(1 << CLDMA_HIF_ID, IN);
-		ccci_hif_hw_reset(1 << CLDMA_HIF_ID);
-		ccci_hif_start(CLDMA_HIF_ID);
-
+		if (hif_mask & BIT(CCIF_HIF_ID))
+			ccci_hif_start(CCIF_HIF_ID);
+		if (hif_mask & BIT(DPMAIF_HIF_ID))
+			ccci_hif_start(DPMAIF_HIF_ID);
+		if (hif_mask & BIT(CLDMA_HIF_ID)) {
+			ccci_hif_late_init(BIT(CLDMA_HIF_ID));
+			ccci_hif_set_clk_cg(BIT(CLDMA_HIF_ID), 1);
+			ccci_hif_clear_all_queue(BIT(CLDMA_HIF_ID), OUT);
+			ccci_hif_clear_all_queue(BIT(CLDMA_HIF_ID), IN);
+			ccci_hif_hw_reset(BIT(CLDMA_HIF_ID));
+			ccci_hif_start(CLDMA_HIF_ID);
+		}
 		break;
 	case READY:
 		break;
@@ -461,7 +463,7 @@ int ccci_hif_state_notification(unsigned char state)
 		break;
 	case EXCEPTION:
 	case WAITING_TO_STOP:
-		if (ccci_hif[DPMAIF_HIF_ID] &&
+		if ((hif_mask & BIT(DPMAIF_HIF_ID)) && ccci_hif[DPMAIF_HIF_ID] &&
 			ccci_hif_op[DPMAIF_HIF_ID]->pre_stop) {
 			ccci_hif_dump_status(1 << DPMAIF_HIF_ID,
 				DUMP_FLAG_REG, NULL, -1);
@@ -469,16 +471,16 @@ int ccci_hif_state_notification(unsigned char state)
 		}
 		break;
 	case GATED:
-		if (ccci_hif[CCIF_HIF_ID] && ccci_hif_op[CCIF_HIF_ID]->stop)
+		if ((hif_mask & BIT(CCIF_HIF_ID)) && ccci_hif[CCIF_HIF_ID] && ccci_hif_op[CCIF_HIF_ID]->stop)
 			ret |= ccci_hif_op[CCIF_HIF_ID]->stop(CCIF_HIF_ID);
 		/* later than ccmni */
-		if (ccci_hif[DPMAIF_HIF_ID] &&
+		if ((hif_mask & BIT(DPMAIF_HIF_ID)) && ccci_hif[DPMAIF_HIF_ID] &&
 			ccci_hif_op[DPMAIF_HIF_ID]->stop) {
 			ccci_hif_dump_status(1 << DPMAIF_HIF_ID,
 				DUMP_FLAG_REG, NULL, -1);
 			ret |= ccci_hif_op[DPMAIF_HIF_ID]->stop(DPMAIF_HIF_ID);
 		}
-		if (ccci_hif[CLDMA_HIF_ID] &&
+		if ((hif_mask & BIT(CLDMA_HIF_ID)) && ccci_hif[CLDMA_HIF_ID] &&
 			ccci_hif_op[CLDMA_HIF_ID]->stop) {
 			ccci_hif_clear(1 << CLDMA_HIF_ID);
 			ccci_hif_stop(CLDMA_HIF_ID);

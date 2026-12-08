@@ -14,7 +14,9 @@
 #include <linux/of_address.h>
 #endif
 #include <linux/sched/clock.h> /* local_clock() */
+#if IS_ENABLED(CONFIG_MTK_EMI)
 #include <soc/mediatek/emi.h>
+#endif
 #if IS_ENABLED(CONFIG_MTK_EMI)
 #include <soc/mediatek/smpu.h>
 #endif
@@ -186,7 +188,7 @@ int fsm_append_command(struct ccci_fsm_ctl *ctl,
 		return -CCCI_ERR_INVALID_PARAM;
 	}
 	cmd = kmalloc(sizeof(struct ccci_fsm_command),
-		(in_irq() || in_softirq()
+		(in_hardirq() || in_softirq()
 		|| irqs_disabled()) ? GFP_ATOMIC : GFP_KERNEL);
 	if (!cmd) {
 		CCCI_ERROR_LOG(0, FSM,
@@ -197,14 +199,14 @@ int fsm_append_command(struct ccci_fsm_ctl *ctl,
 	init_waitqueue_head(&cmd->complete_wq);
 	cmd->cmd_id = cmd_id;
 	cmd->complete = 0;
-	if (in_irq() || irqs_disabled())
+	if (in_hardirq() || irqs_disabled())
 		flag &= ~FSM_CMD_FLAG_WAIT_FOR_COMPLETE;
 	cmd->flag = flag;
 
 	spin_lock_irqsave(&ctl->command_lock, flags);
 	list_add_tail(&cmd->entry, &ctl->command_queue);
 	spin_unlock_irqrestore(&ctl->command_lock, flags);
-	if (!in_irq())
+	if (!in_hardirq())
 		CCCI_NORMAL_LOG(0, FSM,
 			"command %d is appended %x from %ps\n",
 			cmd_id, flag,
@@ -357,7 +359,12 @@ static struct ccci_fsm_command *fsm_check_for_ee(struct ccci_fsm_ctl *ctl,
 static inline int fsm_broadcast_state(struct ccci_fsm_ctl *ctl,
 	enum MD_STATE state)
 {
+	struct ccci_modem *md = ccci_get_modem();
+	unsigned int hif_mask = md->hif_flag;
 	enum MD_STATE old_state;
+
+	if (ccci_m3lite_fixture(&md->plat_dev->dev))
+		hif_mask = BIT(CCIF_HIF_ID);
 
 	if (unlikely(ctl->md_state != BOOT_WAITING_FOR_HS2 && state == READY)) {
 		CCCI_NORMAL_LOG(0, FSM, "ignore HS2 when md_state=%d\n",
@@ -375,7 +382,7 @@ static inline int fsm_broadcast_state(struct ccci_fsm_ctl *ctl,
 	 * otherwise send message on HS2 may fail
 	 */
 	ccci_port_md_status_notify(state);
-	ccci_hif_state_notification(state);
+	ccci_hif_state_notification(state, hif_mask);
 	/* kernel md state receiver */
 	if (old_state != state)
 		broadcast_md_state_kernel(old_state, state);
@@ -1437,6 +1444,33 @@ static int ccci_md_epon_set(void)
 	return ret;
 }
 
+static int ccci_m3lite_control_packet(bool first)
+{
+	struct md_query_ap_feature *query;
+	struct ccci_header *header;
+	struct sk_buff *skb;
+	size_t len = sizeof(*header);
+
+	if (first)
+		len += sizeof(*query);
+	skb = ccci_alloc_skb(len, 0, 1);
+	if (!skb)
+		return -ENOMEM;
+
+	header = skb_put_zero(skb, len);
+	header->data[0] = CCCI_MAGIC_NUM;
+	header->data[1] = MD_INIT_START_BOOT;
+	header->channel = CCCI_CONTROL_RX;
+	if (first) {
+		header->reserved = MD_INIT_CHK_ID;
+		query = (void *)(header + 1);
+		query->head_pattern = MD_FEATURE_QUERY_PATTERN;
+		query->tail_pattern = MD_FEATURE_QUERY_PATTERN;
+	}
+	pr_info("R3-MD: inject HS%d (%zu bytes)\n", first ? 1 : 2, len);
+	return ccci_fsm_recv_control_packet(skb);
+}
+
 static void fsm_routine_start(struct ccci_fsm_ctl *ctl,
 	struct ccci_fsm_command *cmd)
 {
@@ -1445,7 +1479,8 @@ static void fsm_routine_start(struct ccci_fsm_ctl *ctl,
 	struct ccci_fsm_event *event = NULL;
 	struct ccci_fsm_event  *next = NULL;
 	unsigned long flags;
-	struct arm_smccc_res res;
+	struct ccci_modem *md = ccci_get_modem();
+	bool fixture = ccci_m3lite_fixture(&md->plat_dev->dev);
 
 	/* 1. state sanity check */
 	if (ctl->curr_state == CCCI_FSM_READY)
@@ -1459,10 +1494,6 @@ static void fsm_routine_start(struct ccci_fsm_ctl *ctl,
 	ctl->curr_state = CCCI_FSM_STARTING;
 	atomic_set(&md_ee_occurred, 0);
 	__pm_stay_awake(ctl->wakelock);
-	arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, CCIF_CLK_REQUEST,
-		0, 0, 0, 0, 0, 0, &res);
-	CCCI_NORMAL_LOG(MD_SYS1, FSM, "%s [CCIF_CLK_REQUEST] res = 0x%lX\n",
-		__func__, res.a0);
 
 
 	/* 2. poll for critical users exit */
@@ -1505,6 +1536,8 @@ static void fsm_routine_start(struct ccci_fsm_ctl *ctl,
 	ret = ccci_md_start();
 	if (ret)
 		goto fail;
+	if (fixture && ccci_m3lite_control_packet(true))
+		goto fail;
 	ctl->boot_count++;
 	count = 0;
 	while (count < BOOT_TIMEOUT/EVENT_POLL_INTEVAL && !needforcestop) {
@@ -1531,10 +1564,16 @@ static void fsm_routine_start(struct ccci_fsm_ctl *ctl,
 						event->length);
 				fsm_finish_event(ctl, event);
 				spin_unlock_irqrestore(&ctl->event_lock, flags);
-				ccci_md_dump_info(DUMP_MD_BOOTUP_STATUS, NULL, 0);
+				if (!fixture)
+					ccci_md_dump_info(DUMP_MD_BOOTUP_STATUS, NULL, 0);
 				/* this API would alloc skb */
 				ret = ccci_md_send_runtime_data();
 				CCCI_NORMAL_LOG(0, FSM, "send runtime data %d\n", ret);
+				if (fixture) {
+					pr_info("R3-MD: AP runtime data send rc=%d\n", ret);
+					if (ret || ccci_m3lite_control_packet(false))
+						goto fail;
+				}
 				spin_lock_irqsave(&ctl->event_lock, flags);
 			} else if (event->event_id == CCCI_EVENT_HS2) {
 				hs2_got = 1;
@@ -1561,10 +1600,6 @@ static void fsm_routine_start(struct ccci_fsm_ctl *ctl,
 	}
 	if (needforcestop) {
 		fsm_finish_command(ctl, cmd, -1);
-		arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, CCIF_CLK_RELEASE,
-			0, 0, 0, 0, 0, 0, &res);
-		CCCI_NORMAL_LOG(MD_SYS1, FSM, "%s [CCIF_CLK_RELEASE] res = 0x%lX\n",
-			__func__, res.a0);
 		return;
 	}
 	/* 4. check result, finish command */
@@ -1575,10 +1610,6 @@ fail:
 		fsm_routine_exception(ctl, NULL, EXCEPTION_HS1_TIMEOUT);
 	fsm_finish_command(ctl, cmd, -1);
 	__pm_relax(ctl->wakelock);
-	arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, CCIF_CLK_RELEASE,
-		0, 0, 0, 0, 0, 0, &res);
-	CCCI_NORMAL_LOG(MD_SYS1, FSM, "%s [CCIF_CLK_RELEASE] res = 0x%lX\n",
-		__func__, res.a0);
 	return;
 
 fail_ee:
@@ -1587,10 +1618,6 @@ fail_ee:
 	 */
 	fsm_finish_command(ctl, cmd, -1);
 	__pm_relax(ctl->wakelock);
-	arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, CCIF_CLK_RELEASE,
-		0, 0, 0, 0, 0, 0, &res);
-	CCCI_NORMAL_LOG(MD_SYS1, FSM, "%s [CCIF_CLK_RELEASE] res = 0x%lX\n",
-		__func__, res.a0);
 	return;
 
 success:
@@ -1599,10 +1626,6 @@ success:
 	ccci_md_post_start();
 	fsm_finish_command(ctl, cmd, 1);
 	__pm_relax(ctl->wakelock);
-	arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, CCIF_CLK_RELEASE,
-		0, 0, 0, 0, 0, 0, &res);
-	CCCI_NORMAL_LOG(MD_SYS1, FSM, "%s [CCIF_CLK_RELEASE] res = 0x%lX\n",
-		__func__, res.a0);
 	__pm_wakeup_event(ctl->wakelock, jiffies_to_msecs(10 * HZ));
 }
 

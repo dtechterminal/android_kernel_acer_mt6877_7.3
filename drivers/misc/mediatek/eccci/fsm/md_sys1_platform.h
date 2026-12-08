@@ -5,6 +5,7 @@
 
 #ifndef __MD_SYS1_PLATFORM_H__
 #define __MD_SYS1_PLATFORM_H__
+#include <linux/of.h>
 
 #include <linux/io.h>
 #include <linux/skbuff.h>
@@ -147,8 +148,6 @@ enum MD_REG_DUMP_ID {
 };
 
 /* ADD_SYS_CORE */
-int ccci_modem_syssuspend(void);
-void ccci_modem_sysresume(void);
 void legacy_md_dump_register(struct ccci_modem *md);
 
 #if IS_ENABLED(CONFIG_MTK_EMI)
@@ -164,4 +163,10 @@ unsigned int ccci_get_ap_plat(void);
 extern void spmi_dump_pmif_record_reg(void);
 #endif
 u32 get_expected_boot_status_val(void);
+static inline bool ccci_m3lite_fixture(struct device *dev)
+{
+	return IS_ENABLED(CONFIG_MTK_ECCCI_M3LITE_FIXTURE) &&
+	       of_property_read_bool(dev->of_node, "dtt,m3lite-modem-fixture");
+}
+
 #endif				/* __MD_SYS1_PLATFORM_H__ */

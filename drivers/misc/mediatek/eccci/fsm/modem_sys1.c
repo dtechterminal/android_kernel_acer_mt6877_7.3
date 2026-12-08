@@ -182,6 +182,20 @@ static int md_cd_start(struct ccci_modem *md)
 {
 	int ret = 0;
 
+	if (ccci_m3lite_fixture(&md->plat_dev->dev)) {
+		pr_info("R3-MD: synthetic peer replaces firmware and power-on\n");
+		atomic_set(&md->reset_on_going, 0);
+		return 0;
+	}
+
+	/* LK and secure firmware provide the loaded MD1 image. */
+	ret = ccci_get_md_check_hdr_inf(&md->per_md_data.img_info[IMG_MD],
+					md->per_md_data.img_post_fix);
+	if (ret < 0) {
+		CCCI_BOOTUP_LOG(0, TAG, "LK MD1 handoff metadata unavailable (%d)\n", ret);
+		return ret;
+	}
+
 	if (md->per_md_data.config.setting & MD_SETTING_FIRST_BOOT) {
 		md_sys1_sw_init(md);
 		if (md->hw_info->plat_ptr->start_platform) {
@@ -194,19 +208,6 @@ static int md_cd_start(struct ccci_modem *md)
 		}
 		md->per_md_data.config.setting &= ~MD_SETTING_FIRST_BOOT;
 	}
-
-	CCCI_BOOTUP_LOG(0, TAG, "modem is starting\n");
-	/* 1. load modem image */
-
-	CCCI_BOOTUP_LOG(0, TAG, "modem image ready, bypass load\n");
-	ret = ccci_get_md_check_hdr_inf(
-		&md->per_md_data.img_info[IMG_MD],
-		md->per_md_data.img_post_fix);
-	if (ret < 0) {
-		CCCI_BOOTUP_LOG(0, TAG, "partition read fail(%d)\n", ret);
-		/* goto out; */
-	} else
-		CCCI_BOOTUP_LOG(0, TAG, "partition read success\n");
 
 	/* 4. power on modem, do NOT touch MD register before this */
 	if (md->hw_info->plat_ptr->power_on) {
@@ -1131,7 +1132,7 @@ static void ccci_modem_restore_reg(struct ccci_modem *md)
 	ccci_hif_resume(md->hif_flag);
 }
 
-int ccci_modem_syssuspend(void)
+static int ccci_modem_syssuspend(void *data)
 {
 	struct ccci_modem *md;
 
@@ -1142,7 +1143,7 @@ int ccci_modem_syssuspend(void)
 	return 0;
 }
 
-void ccci_modem_sysresume(void)
+static void ccci_modem_sysresume(void *data)
 {
 	struct ccci_modem *md;
 
@@ -1153,9 +1154,13 @@ void ccci_modem_sysresume(void)
 }
 
 
-static struct syscore_ops ccci_modem_sysops = {
+static const struct syscore_ops ccci_modem_sysops = {
 	.suspend = ccci_modem_syssuspend,
 	.resume = ccci_modem_sysresume,
+};
+
+static struct syscore ccci_modem_syscore = {
+	.ops = &ccci_modem_sysops,
 };
 
 /* setup function is only for data structure initialization */
@@ -1168,10 +1173,13 @@ struct ccci_modem *ccci_md_alloc(int private_size)
 			"fail to allocate memory for modem structure\n");
 		goto out;
 	}
-	if (private_size > 0)
+	if (private_size > 0) {
 		md->private_data = kzalloc(private_size, GFP_KERNEL);
-	else
-		md->private_data = NULL;
+		if (!md->private_data) {
+			kfree(md);
+			return NULL;
+		}
+	}
 	md->per_md_data.config.setting |= MD_SETTING_FIRST_BOOT;
 	md->per_md_data.is_in_ee_dump = 0;
 	md->is_force_asserted = 0;
@@ -1189,7 +1197,8 @@ void ccci_md_config(struct ccci_modem *md)
 		md->per_md_data.config.setting |= MD_SETTING_ENABLE;
 	else
 		md->per_md_data.config.setting &= ~MD_SETTING_ENABLE;
-	if (md_cd_plat_val_ptr.md_gen <= 6295)
+	if (md_cd_plat_val_ptr.md_gen <= 6295 ||
+	    ccci_m3lite_fixture(&md->plat_dev->dev))
 		ap_md_mem_init_for_legacy(&md->mem_layout);
 	else
 		ap_md_mem_init(&md->mem_layout);
@@ -1317,9 +1326,6 @@ int ccci_modem_init_common(struct platform_device *plat_dev,
 		"%s:md=%p,md->private_data=%p\n", __func__,
 		md, md->private_data);
 
-	/* register modem */
-	ccci_md_register(md);
-
 	/* init modem private data */
 	md_info = (struct md_sys1_info *)md->private_data;
 
@@ -1330,7 +1336,8 @@ int ccci_modem_init_common(struct platform_device *plat_dev,
 		CCCI_ERROR_LOG(0, TAG,
 			"%s %d: init wakeup source fail",
 			__func__, __LINE__);
-		return -1;
+		ret = -ENOMEM;
+		goto free_modem;
 	}
 	scnprintf(md_info->peer_wakelock_name,
 		sizeof(md_info->peer_wakelock_name), "md_cldma_peer");
@@ -1341,7 +1348,8 @@ int ccci_modem_init_common(struct platform_device *plat_dev,
 		CCCI_ERROR_LOG(0, TAG,
 			"%s %d: init wakeup source fail",
 			__func__, __LINE__);
-		return -1;
+		ret = -ENOMEM;
+		goto free_trm_wakelock;
 	}
 	/* Copy HW info */
 	md_info->channel_id = 0;
@@ -1360,8 +1368,12 @@ int ccci_modem_init_common(struct platform_device *plat_dev,
 			md->hif_flag = (1 << DPMAIF_HIF_ID | 1 << MD1_NORMAL_HIF);
 	}
 
+	ret = ccci_md_register(md);
+	if (ret)
+		goto free_peer_wakelock;
+
 	/* register SYS CORE suspend resume call back */
-	register_syscore_ops(&ccci_modem_sysops);
+	register_syscore(&ccci_modem_syscore);
 
 	/* add sysfs entries */
 	md_cd_sysfs_init(md);
@@ -1369,5 +1381,14 @@ int ccci_modem_init_common(struct platform_device *plat_dev,
 	plat_dev->dev.platform_data = md;
 
 	return 0;
+
+free_peer_wakelock:
+	wakeup_source_unregister(md_info->peer_wake_lock);
+free_trm_wakelock:
+	wakeup_source_unregister(md->trm_wake_lock);
+free_modem:
+	kfree(md->private_data);
+	kfree(md);
+	return ret;
 }
 EXPORT_SYMBOL(ccci_modem_init_common);
