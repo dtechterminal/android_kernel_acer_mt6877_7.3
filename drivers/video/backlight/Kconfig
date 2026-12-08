@@ -529,6 +529,10 @@ config BACKLIGHT_LED
 	  If you have a LCD backlight adjustable by LED class driver, say Y
 	  to enable this driver.
 
+config BACKLIGHT_BCT3220_M3
+	tristate "Acer M3 BCT3220 backlight"
+	depends on OF && GPIOLIB
+
 endif # BACKLIGHT_CLASS_DEVICE
 
 endmenu

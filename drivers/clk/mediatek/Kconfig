@@ -18,6 +18,13 @@ config COMMON_CLK_MEDIATEK_FHCTL
 	  This driver supports MediaTek frequency hopping and
 	  spread spectrum clocking features.
 
+config COMMON_CLK_MT6877_MMSYS
+	tristate "Clock driver for MediaTek MT6877 MMSYS"
+	depends on OF
+	select MFD_SYSCON
+	help
+	  This driver provides the multimedia clock gates of the MT6877.
+
 config COMMON_CLK_MT2701
 	bool "Clock driver for MediaTek MT2701"
 	depends on (ARCH_MEDIATEK && ARM) || COMPILE_TEST

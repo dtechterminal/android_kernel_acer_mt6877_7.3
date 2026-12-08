@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/acer,m3-display-power-controller.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Acer M3 MediaTek MT6877 display power domain
+
+maintainers:
+  - Matthias Brugger <matthias.bgg@gmail.com>
+  - AngeloGioacchino Del Regno <angelogioacchino.delregno@collabora.com>
+
+description: |
+  The Acer M3 display island has a board-specific MT6877 bus-protection
+  release sequence. The provider controls the one display power island via
+  the SPM and uses infracfg to isolate the display bus. Only the display
+  selector and display SMI clocks remain enabled while the island is on.
+  The MDP selector and gate are held during the SRAM and bus transitions.
+
+properties:
+  compatible:
+    const: acer,m3-display-power-controller
+
+  '#power-domain-cells':
+    const: 0
+
+  mediatek,spm:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Phandle to the MT6877 SPM syscon.
+
+  mediatek,infracfg:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Phandle to the MT6877 infra-AO syscon.
+
+  clocks:
+    items:
+      - description: TOPCKGEN display clock selector
+      - description: MMSYS SMI common gate
+      - description: MMSYS SMI infra gate
+      - description: MMSYS SMI IOMMU gate
+      - description: MMSYS SMI GALS gate
+      - description: TOPCKGEN media data path clock selector
+      - description: MDPSYS SMI0 gate
+
+  clock-names:
+    items:
+      - const: disp
+      - const: disp-smi-common
+      - const: disp-smi-infra
+      - const: disp-smi-iommu
+      - const: disp-smi-gals
+      - const: mdp
+      - const: mdp-smi
+
+required:
+  - compatible
+  - '#power-domain-cells'
+  - mediatek,spm
+  - mediatek,infracfg
+  - clocks
+  - clock-names
+
+additionalProperties: false
+
+examples:
+  - |
+    power-controller-display {
+        compatible = "acer,m3-display-power-controller";
+        #power-domain-cells = <0>;
+        mediatek,spm = <&spm>;
+        mediatek,infracfg = <&infracfg>;
+        clocks = <&topckgen 126>, <&mmsys 16>, <&mmsys 11>,
+                 <&mmsys 21>, <&mmsys 19>, <&topckgen 127>,
+                 <&mdpsys 6>;
+        clock-names = "disp", "disp-smi-common", "disp-smi-infra",
+                      "disp-smi-iommu", "disp-smi-gals", "mdp", "mdp-smi";
+    };

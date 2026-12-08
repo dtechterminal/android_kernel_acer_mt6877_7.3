@@ -74,6 +74,7 @@ properties:
           - mediatek,mt2712-m4u  # generation two
           - mediatek,mt6779-m4u  # generation two
           - mediatek,mt6795-m4u  # generation two
+          - mediatek,mt6877-iommu-mm         # generation two
           - mediatek,mt6893-iommu-mm         # generation two
           - mediatek,mt8167-m4u  # generation two
           - mediatek,mt8173-m4u  # generation two
@@ -206,6 +207,22 @@ allOf:
     then:
       required:
         - mediatek,infracfg
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: mediatek,mt6877-iommu-mm
+    then:
+      properties:
+        mediatek,larbs:
+          minItems: 2
+          maxItems: 2
+          description: Phandles to display larb0 and larb1 in that order.
+      required:
+        - clocks
+        - clock-names
+        - power-domains
 
   - if: # The IOMMUs don't have larbs.
       not:

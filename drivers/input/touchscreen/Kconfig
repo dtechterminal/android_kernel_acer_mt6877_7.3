@@ -12,6 +12,13 @@ menuconfig INPUT_TOUCHSCREEN
 
 if INPUT_TOUCHSCREEN
 
+config TOUCHSCREEN_FT6426_M3
+	tristate "Acer M3 FT6426 touchscreen"
+	depends on I2C && OF && GPIOLIB && IIO && DRM_PANEL
+	depends on REGULATOR
+	help
+	  Enable the FocalTech FT6426 touchscreen on the Acer M3.
+
 config TOUCHSCREEN_88PM860X
 	tristate "Marvell 88PM860x touchscreen"
 	depends on MFD_88PM860X
