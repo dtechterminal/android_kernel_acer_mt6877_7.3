@@ -1023,4 +1023,13 @@ config INPUT_STPMIC1_ONKEY
 	  To compile this driver as a module, choose M here: the
 	  module will be called stpmic1_onkey.
 
+config INPUT_AW96103_M3
+	tristate "Acer M3 AW96103 proximity sensors"
+	depends on I2C && OF && GPIOLIB
+	select REGMAP
+	select FW_LOADER
+	help
+	  Support the Acer M3's three AW96103 SAR sensors and their
+	  board-specific channel mapping and firmware.
+
 endif
