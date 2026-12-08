@@ -614,4 +614,12 @@ source "drivers/misc/keba/Kconfig"
 source "drivers/misc/amd-sbi/Kconfig"
 source "drivers/misc/rp1/Kconfig"
 source "drivers/misc/issei/Kconfig"
+config M3_BOOT_GUARD
+	bool "Acer M3 test boot guard"
+	depends on ARM64 && ARCH_MEDIATEK && OF && PROC_FS
+	help
+	  Arm the TOPRGU bootloader reboot mode during a test boot and
+	  return to fastboot unless userspace confirms the boot through
+	  /proc/m3_boot_guard. Enable this only in the Acer M3 test image.
+
 endmenu

@@ -74,3 +74,4 @@ obj-$(CONFIG_MISC_RP1)		+= rp1/
 obj-$(CONFIG_INTEL_SSEI)	+= issei/
 obj-$(CONFIG_PKVM_SMC_FILTER)	+= pkvm-smc/
 obj-$(CONFIG_PKVM_IOMMU_TEMPLATE) += pkvm-iommu-temp/
+obj-$(CONFIG_M3_BOOT_GUARD)	+= m3_boot_guard.o
