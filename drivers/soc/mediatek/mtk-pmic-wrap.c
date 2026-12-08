@@ -84,6 +84,7 @@
 #define PWRAP_CAP_WDT_SRC1	BIT(4)
 #define PWRAP_CAP_ARB		BIT(5)
 #define PWRAP_CAP_ARB_MT8186	BIT(8)
+#define PWRAP_CAP_FIRMWARE_INIT	BIT(9)
 
 /* defines for slave device wrapper registers */
 enum dew_regs {
@@ -1319,6 +1320,7 @@ enum pwrap_type {
 	PWRAP_MT6795,
 	PWRAP_MT6797,
 	PWRAP_MT6873,
+	PWRAP_MT6877,
 	PWRAP_MT7622,
 	PWRAP_MT8135,
 	PWRAP_MT8173,
@@ -1852,6 +1854,8 @@ static int pwrap_init_cipher(struct pmic_wrapper *wrp)
 	case PWRAP_MT7622:
 		pwrap_writel(wrp, 0, PWRAP_CIPHER_EN);
 		break;
+	case PWRAP_MT6877:
+		return -EOPNOTSUPP;
 	case PWRAP_MT6873:
 	case PWRAP_MT8183:
 	case PWRAP_MT8195:
@@ -2341,6 +2345,22 @@ static const struct pmic_wrapper_type pwrap_mt6873 = {
 	.init_soc_specific = NULL,
 };
 
+/* MT6877 uses PMIF SPI software interface 2 for AP PMIC access. */
+static const int mt6877_regs[] = {
+	[PWRAP_INIT_DONE2] =		0x000,
+	[PWRAP_WACS2_CMD] =		0x880,
+	[PWRAP_SWINF_2_WDATA_31_0] =	0x884,
+	[PWRAP_SWINF_2_RDATA_31_0] =	0x894,
+	[PWRAP_WACS2_VLDCLR] =		0x8a4,
+	[PWRAP_WACS2_RDATA] =		0x8a8,
+};
+
+static const struct pmic_wrapper_type pwrap_mt6877 = {
+	.regs = mt6877_regs,
+	.type = PWRAP_MT6877,
+	.caps = PWRAP_CAP_ARB | PWRAP_CAP_FIRMWARE_INIT,
+};
+
 static const struct pmic_wrapper_type pwrap_mt7622 = {
 	.regs = mt7622_regs,
 	.type = PWRAP_MT7622,
@@ -2451,6 +2471,7 @@ static const struct of_device_id of_pwrap_match_tbl[] = {
 	{ .compatible = "mediatek,mt6795-pwrap", .data = &pwrap_mt6795 },
 	{ .compatible = "mediatek,mt6797-pwrap", .data = &pwrap_mt6797 },
 	{ .compatible = "mediatek,mt6873-pwrap", .data = &pwrap_mt6873 },
+	{ .compatible = "mediatek,mt6877-pwrap", .data = &pwrap_mt6877 },
 	{ .compatible = "mediatek,mt7622-pwrap", .data = &pwrap_mt7622 },
 	{ .compatible = "mediatek,mt8135-pwrap", .data = &pwrap_mt8135 },
 	{ .compatible = "mediatek,mt8173-pwrap", .data = &pwrap_mt8173 },
@@ -2462,6 +2483,43 @@ static const struct of_device_id of_pwrap_match_tbl[] = {
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(of, of_pwrap_match_tbl);
+
+static int pwrap_probe_firmware_initialized(struct pmic_wrapper *wrp)
+{
+	static const char * const clock_names[] = {
+		"spi", "wrap", "ulposc", "ulposc_osc",
+	};
+	struct device *dev = wrp->dev;
+	unsigned int i, value;
+	struct clk *clk;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(clock_names); i++) {
+		clk = devm_clk_get_enabled(dev, clock_names[i]);
+		if (IS_ERR(clk))
+			return dev_err_probe(dev, PTR_ERR(clk),
+					     "failed to enable %s clock\n", clock_names[i]);
+	}
+
+	/* Firmware owns SPI timing, arbitration and the wrapper event IRQs. */
+	if (!pwrap_readl(wrp, PWRAP_INIT_DONE2) ||
+	    !(pwrap_readl(wrp, PWRAP_WACS2_RDATA) & PWRAP_STATE_INIT_DONE1))
+		return dev_err_probe(dev, -ENODEV,
+				     "PMIF SPI was not initialized by firmware\n");
+
+	ret = pwrap_read(wrp, wrp->slave->dew_regs[PWRAP_DEW_READ_TEST], &value);
+	if (ret)
+		return dev_err_probe(dev, ret, "PMIF SPI read test failed\n");
+	if (value != PWRAP_DEW_READ_TEST_VAL)
+		return dev_err_probe(dev, -ENODEV,
+				     "PMIF SPI returned unexpected test value %#x\n", value);
+
+	wrp->regmap = devm_regmap_init(dev, NULL, wrp, wrp->slave->regops->regmap);
+	if (IS_ERR(wrp->regmap))
+		return PTR_ERR(wrp->regmap);
+
+	return devm_of_platform_populate(dev);
+}
 
 static int pwrap_probe(struct platform_device *pdev)
 {
@@ -2516,6 +2574,12 @@ static int pwrap_probe(struct platform_device *pdev)
 				"cannot get pwrap-bridge reset: %d\n", ret);
 			return ret;
 		}
+	}
+
+	if (HAS_CAP(wrp->master->caps, PWRAP_CAP_FIRMWARE_INIT)) {
+		if (wrp->slave->type != PMIC_MT6359)
+			return -ENODEV;
+		return pwrap_probe_firmware_initialized(wrp);
 	}
 
 	ret = devm_clk_bulk_get_all_enabled(wrp->dev, &clk);
