@@ -155,6 +155,7 @@ struct lvts_data {
 	const u32 *conn_cmd;
 	const u32 *init_cmd;
 	bool manual_rck;
+	unsigned int domain_max_dt_id;
 	int num_cal_offsets;
 	int num_lvts_ctrl;
 	int num_conn_cmd;
@@ -633,6 +634,33 @@ static irqreturn_t lvts_irq_handler(int irq, void *data)
 static const struct thermal_zone_device_ops lvts_ops = {
 	.get_temp = lvts_get_temp,
 	.set_trips = lvts_set_trips,
+};
+
+static int lvts_get_domain_max(struct thermal_zone_device *tz, int *temp)
+{
+	struct lvts_domain *domain = thermal_zone_device_priv(tz);
+	int hottest = INT_MIN;
+	unsigned int i, j;
+
+	for (i = 0; i < domain->num_lvts_ctrl; i++) {
+		struct lvts_ctrl *ctrl = &domain->lvts_ctrl[i];
+		const struct lvts_ctrl_data *data = &ctrl->lvts_data->lvts_ctrl[i];
+
+		lvts_for_each_valid_sensor(j, data) {
+			u32 value = readl(ctrl->sensors[j].msr);
+
+			if (value & BIT(16))
+				hottest = max(hottest, lvts_raw_to_temp(value, ctrl->lvts_data));
+		}
+	}
+	if (hottest == INT_MIN)
+		return -EAGAIN;
+	*temp = hottest;
+	return 0;
+}
+
+static const struct thermal_zone_device_ops lvts_domain_max_ops = {
+	.get_temp = lvts_get_domain_max,
 };
 
 static int lvts_sensor_init(struct device *dev, struct lvts_ctrl *lvts_ctrl,
@@ -1515,6 +1543,15 @@ static int lvts_domain_init(struct device *dev, struct lvts_domain *lvts_td,
 		}
 	}
 
+	if (lvts_data->domain_max_dt_id) {
+		struct thermal_zone_device *zone;
+
+		zone = devm_thermal_of_zone_register(dev, lvts_data->domain_max_dt_id, lvts_td,
+						    &lvts_domain_max_ops);
+		if (IS_ERR(zone) && PTR_ERR(zone) != -ENODEV)
+			return PTR_ERR(zone);
+	}
+
 	return lvts_debugfs_init(dev, lvts_td);
 }
 
@@ -2150,6 +2187,7 @@ static const struct lvts_data mt6877_lvts_mcu_data = {
 	.gt_calib_bit_offset = 24,
 	.def_calibration = 35000,
 	.manual_rck = true,
+	.domain_max_dt_id = MT6877_LVTS_DOMAIN_MAX,
 };
 
 static const struct lvts_ctrl_data mt6877_lvts_ap_data_ctrl[] = {
@@ -2202,6 +2240,7 @@ static const struct lvts_data mt6877_lvts_ap_data = {
 	.gt_calib_bit_offset = 24,
 	.def_calibration = 35000,
 	.manual_rck = true,
+	.domain_max_dt_id = MT6877_LVTS_DOMAIN_MAX,
 };
 
 static const struct lvts_data mt7987_lvts_ap_data = {

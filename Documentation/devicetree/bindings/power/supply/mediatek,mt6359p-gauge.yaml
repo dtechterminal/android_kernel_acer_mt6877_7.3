@@ -22,6 +22,9 @@ allOf:
         - mediatek,ntc-pull-up-ohms
     then:
       properties:
+  "#thermal-sensor-cells":
+    const: 0
+
         io-channels:
           minItems: 3
         io-channel-names:

@@ -194,10 +194,20 @@ static int mt6360_adc_read_raw(struct iio_dev *iio_dev, const struct iio_chan_sp
 			       int *val, int *val2, long mask)
 {
 	struct mt6360_adc_data *mad = iio_priv(iio_dev);
+	int ret;
 
 	switch (mask) {
 	case IIO_CHAN_INFO_RAW:
 		return mt6360_adc_read_channel(mad, chan->channel, val);
+	case IIO_CHAN_INFO_PROCESSED:
+		if (chan->channel != MT6360_CHAN_TEMP_JC)
+			return -EINVAL;
+		ret = mt6360_adc_read_channel(mad, chan->channel, val);
+		if (ret < 0)
+			return ret;
+		/* Stock junction calibration, expressed directly in milli-Celsius. */
+		*val = *val * 1050 - 80000;
+		return IIO_VAL_INT;
 	case IIO_CHAN_INFO_SCALE:
 		return mt6360_adc_read_scale(mad, chan->channel, val, val2);
 	case IIO_CHAN_INFO_OFFSET:
@@ -237,7 +247,9 @@ static const struct iio_info mt6360_adc_iio_info = {
 	.indexed = 1,						\
 	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |		\
 				BIT(IIO_CHAN_INFO_SCALE) |	\
-				BIT(IIO_CHAN_INFO_OFFSET),	\
+				BIT(IIO_CHAN_INFO_OFFSET) |	\
+			  (MT6360_CHAN_##_idx == MT6360_CHAN_TEMP_JC ? \
+			   BIT(IIO_CHAN_INFO_PROCESSED) : 0), \
 }
 
 static const struct iio_chan_spec mt6360_adc_channels[] = {

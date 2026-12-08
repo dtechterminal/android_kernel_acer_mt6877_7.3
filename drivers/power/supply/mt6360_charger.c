@@ -16,6 +16,7 @@
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
+#include <linux/thermal.h>
 
 #if IS_ENABLED(CONFIG_MT6360_CHARGE_WINDOW_KUNIT_TEST)
 #include <kunit/test.h>
@@ -161,6 +162,8 @@ struct mt6360_chg_info {
 	struct mt6360_charge_window window;
 	bool policy_blocked;
 	bool restore_chg_en;
+	int requested_ichg_ua;
+	unsigned long cooling_state;
 };
 
 enum mt6360_iinlmtsel {
@@ -403,17 +406,72 @@ static int mt6360_charger_set_online(struct mt6360_chg_info *mci,
 				  force_sleep << MT6360_FSLP_SHFT);
 }
 
+/* Stock clbcct current ceilings in descending order, in microamps. */
+static const int mt6360_cooling_limits[] = { MT6360_ICHG_MAX, 550000, 350000, 150000 };
+
+static int mt6360_charger_write_ichg(struct mt6360_chg_info *mci, int requested,
+				     unsigned long state)
+{
+	int limit = clamp(requested, MT6360_ICHG_MIN, mt6360_cooling_limits[state]);
+	u32 sel;
+
+	linear_range_get_selector_within(&mt6360_chg_range[MT6360_RANGE_ICHG], limit, &sel);
+	return regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL7,
+				  MT6360_ICHG_MASK, sel << MT6360_ICHG_SHFT);
+}
+
 static int mt6360_charger_set_ichg(struct mt6360_chg_info *mci,
 				   const union power_supply_propval *val)
 {
-	u32 sel;
+	int ret;
 
-	linear_range_get_selector_within(&mt6360_chg_range[MT6360_RANGE_ICHG], val->intval, &sel);
-	return regmap_update_bits(mci->regmap,
-				  MT6360_PMU_CHG_CTRL7,
-				  MT6360_ICHG_MASK,
-				  sel << MT6360_ICHG_SHFT);
+	guard(mutex)(&mci->window_lock);
+	ret = mt6360_charger_write_ichg(mci, val->intval, mci->cooling_state);
+	if (!ret)
+		mci->requested_ichg_ua = val->intval;
+	return ret;
 }
+
+static int mt6360_cooling_get_max(struct thermal_cooling_device *cdev, unsigned long *state)
+{
+	*state = ARRAY_SIZE(mt6360_cooling_limits) - 1;
+	return 0;
+}
+
+static int mt6360_cooling_get_cur(struct thermal_cooling_device *cdev, unsigned long *state)
+{
+	struct mt6360_chg_info *mci = cdev->devdata;
+
+	guard(mutex)(&mci->window_lock);
+	*state = mci->cooling_state;
+	return 0;
+}
+
+static int mt6360_cooling_set_cur(struct thermal_cooling_device *cdev, unsigned long state)
+{
+	struct mt6360_chg_info *mci = cdev->devdata;
+	int ret;
+
+	if (state >= ARRAY_SIZE(mt6360_cooling_limits))
+		return -EINVAL;
+
+	scoped_guard(mutex, &mci->window_lock) {
+		if (state == mci->cooling_state)
+			return 0;
+		ret = mt6360_charger_write_ichg(mci, mci->requested_ichg_ua, state);
+		if (!ret)
+			mci->cooling_state = state;
+	}
+	if (!ret)
+		power_supply_changed(mci->psy);
+	return ret;
+}
+
+static const struct thermal_cooling_device_ops mt6360_cooling_ops = {
+	.get_max_state = mt6360_cooling_get_max,
+	.get_cur_state = mt6360_cooling_get_cur,
+	.set_cur_state = mt6360_cooling_set_cur,
+};
 
 static int mt6360_charger_set_cv(struct mt6360_chg_info *mci,
 				 const union power_supply_propval *val)
@@ -1068,6 +1126,7 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 	struct mt6360_chg_info *mci;
 	struct power_supply_config charger_cfg = {};
 	struct regulator_config config = { };
+	bool cooling;
 	int ret;
 
 	mci = devm_kzalloc(&pdev->dev, sizeof(*mci), GFP_KERNEL);
@@ -1106,6 +1165,17 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "Failed to initial setting\n");
 
+	cooling = IS_ENABLED(CONFIG_THERMAL_OF) &&
+		  device_property_present(mci->dev, "#cooling-cells");
+	if (cooling) {
+		union power_supply_propval ichg;
+
+		ret = mt6360_charger_get_ichg(mci, &ichg);
+		if (ret)
+			return dev_err_probe(mci->dev, ret, "Failed to read charge current\n");
+		mci->requested_ichg_ua = ichg.intval;
+	}
+
 	memcpy(&mci->psy_desc, &mt6360_charger_desc, sizeof(mci->psy_desc));
 	mci->psy_desc.name = dev_name(&pdev->dev);
 	charger_cfg.drv_data = mci;
@@ -1116,6 +1186,14 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, PTR_ERR(mci->psy),
 				     "Failed to register power supply dev\n");
 
+	if (cooling) {
+		struct thermal_cooling_device *cdev;
+
+		cdev = devm_thermal_of_cooling_device_register(mci->dev, 0, "mt6360-chg-current",
+							      mci, &mt6360_cooling_ops);
+		if (IS_ERR(cdev))
+			return dev_err_probe(mci->dev, PTR_ERR(cdev), "Failed to register cooling\n");
+	}
 
 	if (mci->battery) {
 		ret = devm_delayed_work_autocancel(&pdev->dev, &mci->window_work,
