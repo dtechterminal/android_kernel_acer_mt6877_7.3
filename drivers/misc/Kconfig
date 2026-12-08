@@ -623,4 +623,5 @@ config M3_BOOT_GUARD
 	  return to fastboot unless userspace confirms the boot through
 	  /proc/m3_boot_guard. Enable this only in the Acer M3 test image.
 
+source "drivers/misc/mtk_mddp/Kconfig"
 endmenu

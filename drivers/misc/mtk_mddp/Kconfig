@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config MTK_MDDP_SUPPORT
+	tristate "MediaTek modem-to-Wi-Fi direct path"
+	depends on INET && NF_CONNTRACK
+	help
+	  Expose the MediaTek MDDP tethering control device and the Wi-Fi
+	  driver's attach API. The device build reports the legacy inactive
+	  event and keeps hardware learning disabled.
+	  The optional synthetic transport tests IPv4 admission.
+
+config MTK_MDDP_TEST
+	tristate "MediaTek MDDP synthetic transport and hook test"
+	depends on MTK_MDDP_SUPPORT && NET
+	help
+	  Exercise MDDP with synthetic conntrack and real netfilter hooks.
+	  A mock modem supplies control responses and validates the IPv4
+	  learning trailer. Use this option in test builds with the guest
+	  character device ABI test.

@@ -77,3 +77,4 @@ obj-$(CONFIG_PKVM_IOMMU_TEMPLATE) += pkvm-iommu-temp/
 obj-$(CONFIG_M3_BOOT_GUARD)	+= m3_boot_guard.o
 
 obj-$(CONFIG_MTK_ECCCI_DRIVER) += mediatek/
+obj-$(CONFIG_MTK_MDDP_SUPPORT) += mtk_mddp/
