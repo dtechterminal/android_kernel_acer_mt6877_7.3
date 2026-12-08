@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: GPL-2.0
+/* Broadchip BCT3220 backlight with the Acer M3's 11-bit brightness scale. */
+
+#include <linux/backlight.h>
+#include <linux/delay.h>
+#include <linux/gpio/consumer.h>
+#include <linux/interrupt.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/property.h>
+
+#define BCT3220_MAX_LEVEL	2047
+#define BCT3220_FIRST_LEVEL	8
+#define BCT3220_STEP		256
+#define BCT3220_MAX_PULSES	7
+
+struct bct3220 {
+	struct gpio_desc *enable;
+	int applied_level;
+};
+
+static int bct3220_program(struct bct3220 *chip, int level)
+{
+	unsigned long flags;
+	unsigned int pulses;
+	int ret;
+
+	ret = gpiod_set_value(chip->enable, 0);
+	if (ret)
+		return ret;
+	if (level < BCT3220_FIRST_LEVEL) {
+		usleep_range(200, 300);
+		return 0;
+	}
+
+	pulses = BCT3220_MAX_PULSES -
+		 min((level - BCT3220_FIRST_LEVEL) / BCT3220_STEP,
+		     BCT3220_MAX_PULSES);
+	usleep_range(4000, 4500);
+	ret = gpiod_set_value(chip->enable, 1);
+	if (ret)
+		return ret;
+	usleep_range(35, 50);
+
+	/* The controller treats an extended low pulse as a reset. */
+	local_irq_save(flags);
+	while (pulses--) {
+		ret = gpiod_set_value(chip->enable, 0);
+		if (ret)
+			break;
+		udelay(5);
+		ret = gpiod_set_value(chip->enable, 1);
+		if (ret)
+			break;
+		udelay(5);
+	}
+	local_irq_restore(flags);
+	return ret;
+}
+
+static int bct3220_update_status(struct backlight_device *backlight)
+{
+	struct bct3220 *chip = bl_get_data(backlight);
+	int level = backlight_get_brightness(backlight);
+	int ret;
+
+	if (level < BCT3220_FIRST_LEVEL)
+		level = 0;
+	if (level == chip->applied_level)
+		return 0;
+
+	ret = bct3220_program(chip, level);
+	if (ret) {
+		chip->applied_level = -1;
+		bct3220_program(chip, 0);
+		return ret;
+	}
+
+	chip->applied_level = level;
+	return 0;
+}
+
+static const struct backlight_ops bct3220_ops = {
+	.options = BL_CORE_SUSPENDRESUME,
+	.update_status = bct3220_update_status,
+};
+
+static void bct3220_disable(void *data)
+{
+	struct bct3220 *chip = data;
+
+	bct3220_program(chip, 0);
+}
+
+static int bct3220_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct backlight_properties props = {
+		.type = BACKLIGHT_RAW,
+		.max_brightness = BCT3220_MAX_LEVEL,
+		.power = BACKLIGHT_POWER_OFF,
+	};
+	struct backlight_device *backlight;
+	struct bct3220 *chip;
+	u32 level;
+	int ret;
+
+	chip = devm_kzalloc(dev, sizeof(*chip), GFP_KERNEL);
+	if (!chip)
+		return -ENOMEM;
+
+	chip->enable = devm_gpiod_get(dev, "enable", GPIOD_OUT_LOW);
+	if (IS_ERR(chip->enable))
+		return dev_err_probe(dev, PTR_ERR(chip->enable), "enable GPIO unavailable\n");
+	if (gpiod_cansleep(chip->enable))
+		return dev_err_probe(dev, -EINVAL, "enable GPIO must support timed pulses\n");
+
+	if (device_property_present(dev, "default-brightness-level")) {
+		ret = device_property_read_u32(dev, "default-brightness-level", &level);
+		if (ret)
+			return ret;
+		if (level > props.max_brightness)
+			return -EINVAL;
+		props.brightness = level;
+	}
+
+	ret = devm_add_action_or_reset(dev, bct3220_disable, chip);
+	if (ret)
+		return ret;
+	backlight = devm_backlight_device_register(dev, dev_name(dev), dev, chip,
+						  &bct3220_ops, &props);
+	if (IS_ERR(backlight))
+		return PTR_ERR(backlight);
+	platform_set_drvdata(pdev, backlight);
+	return 0;
+}
+
+static void bct3220_shutdown(struct platform_device *pdev)
+{
+	backlight_disable(platform_get_drvdata(pdev));
+}
+
+static const struct of_device_id bct3220_of_match[] = {
+	{ .compatible = "ai,bct3220-backlight" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, bct3220_of_match);
+
+static struct platform_driver bct3220_driver = {
+	.probe = bct3220_probe,
+	.shutdown = bct3220_shutdown,
+	.driver = {
+		.name = "acer-m3-bct3220",
+		.of_match_table = bct3220_of_match,
+	},
+};
+module_platform_driver(bct3220_driver);
+
+MODULE_DESCRIPTION("Acer M3 BCT3220 backlight");
+MODULE_LICENSE("GPL");

@@ -191,7 +191,9 @@ struct mtk_dsi_driver_data {
 	const u32 reg_vm_cmd_off;
 	const u32 reg_shadow_dbg_off;
 	bool has_shadow_ctl;
+	bool bypass_shadow_only;
 	bool has_size_ctl;
+	bool skip_hstx_ckl_wc;
 	bool cmdq_long_packet_ctl;
 	bool support_per_frame_lp;
 };
@@ -427,7 +429,8 @@ static void mtk_dsi_ps_control(struct mtk_dsi *dsi, bool config_vact)
 	if (config_vact) {
 		vact_nl = FIELD_PREP(VACT_NL, dsi->vm.vactive);
 		writel(vact_nl, dsi->regs + DSI_VACT_NL);
-		writel(ps_wc, dsi->regs + DSI_HSTX_CKL_WC);
+		if (!dsi->driver_data->skip_hstx_ckl_wc)
+			writel(ps_wc, dsi->regs + DSI_HSTX_CKL_WC);
 	}
 	writel(ps_val, dsi->regs + DSI_PSCTRL);
 }
@@ -691,6 +694,17 @@ static void mtk_dsi_lane_ready(struct mtk_dsi *dsi)
 	}
 }
 
+static void mtk_dsi_config_shadow(struct mtk_dsi *dsi)
+{
+	const struct mtk_dsi_driver_data *data = dsi->driver_data;
+
+	if (data->bypass_shadow_only)
+		mtk_dsi_mask(dsi, data->reg_shadow_dbg_off, BYPASS_SHADOW,
+			     BYPASS_SHADOW);
+	else if (data->has_shadow_ctl)
+		writel(FORCE_COMMIT | BYPASS_SHADOW, dsi->regs + data->reg_shadow_dbg_off);
+}
+
 static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 {
 	struct device *dev = dsi->host.dev;
@@ -732,9 +746,7 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 
 	mtk_dsi_enable(dsi);
 
-	if (dsi->driver_data->has_shadow_ctl)
-		writel(FORCE_COMMIT | BYPASS_SHADOW,
-		       dsi->regs + dsi->driver_data->reg_shadow_dbg_off);
+	mtk_dsi_config_shadow(dsi);
 
 	mtk_dsi_reset_engine(dsi);
 	mtk_dsi_phy_timconfig(dsi);
@@ -1284,6 +1296,15 @@ static const struct mtk_dsi_driver_data mt2701_dsi_driver_data = {
 	.reg_shadow_dbg_off = 0x190
 };
 
+static const struct mtk_dsi_driver_data mt6877_dsi_driver_data = {
+	.reg_cmdq_off = 0x200,
+	.reg_vm_cmd_off = 0x130,
+	.reg_shadow_dbg_off = 0x190,
+	.bypass_shadow_only = true,
+	.has_size_ctl = true,
+	.skip_hstx_ckl_wc = true,
+};
+
 static const struct mtk_dsi_driver_data mt8183_dsi_driver_data = {
 	.reg_cmdq_off = 0x200,
 	.reg_vm_cmd_off = 0x130,
@@ -1313,6 +1334,7 @@ static const struct mtk_dsi_driver_data mt8188_dsi_driver_data = {
 static const struct of_device_id mtk_dsi_of_match[] = {
 	{ .compatible = "mediatek,mt2701-dsi", .data = &mt2701_dsi_driver_data },
 	{ .compatible = "mediatek,mt8167-dsi", .data = &mt2701_dsi_driver_data },
+	{ .compatible = "mediatek,mt6877-dsi", .data = &mt6877_dsi_driver_data },
 	{ .compatible = "mediatek,mt8173-dsi", .data = &mt8173_dsi_driver_data },
 	{ .compatible = "mediatek,mt8183-dsi", .data = &mt8183_dsi_driver_data },
 	{ .compatible = "mediatek,mt8186-dsi", .data = &mt8186_dsi_driver_data },

@@ -6,6 +6,7 @@
 
 #include <linux/aperture.h>
 #include <linux/component.h>
+#include <linux/iommu.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
@@ -141,6 +142,13 @@ static const unsigned int mt8173_mtk_ddp_ext[] = {
 	DDP_COMPONENT_DPI0,
 };
 
+static const unsigned int mt6877_mtk_ddp_main[] = {
+	DDP_COMPONENT_OVL_2L0,
+	DDP_COMPONENT_OVL0,
+	DDP_COMPONENT_RDMA0,
+	DDP_COMPONENT_DSI0,
+};
+
 static const unsigned int mt8183_mtk_ddp_main[] = {
 	DDP_COMPONENT_OVL0,
 	DDP_COMPONENT_OVL_2L0,
@@ -273,6 +281,13 @@ static const struct mtk_mmsys_driver_data mt8173_mmsys_driver_data = {
 	.mmsys_dev_num = 1,
 };
 
+static const struct mtk_mmsys_driver_data mt6877_mmsys_driver_data = {
+	.main_path = mt6877_mtk_ddp_main,
+	.main_len = ARRAY_SIZE(mt6877_mtk_ddp_main),
+	.mmsys_dev_num = 1,
+	.shared_ovl_dma = true,
+};
+
 static const struct mtk_mmsys_driver_data mt8183_mmsys_driver_data = {
 	.main_path = mt8183_mtk_ddp_main,
 	.main_len = ARRAY_SIZE(mt8183_mtk_ddp_main),
@@ -342,6 +357,8 @@ static const struct of_device_id mtk_drm_of_ids[] = {
 	  .data = &mt8167_mmsys_driver_data},
 	{ .compatible = "mediatek,mt8173-mmsys",
 	  .data = &mt8173_mmsys_driver_data},
+	{ .compatible = "mediatek,mt6877-mmsys",
+	  .data = &mt6877_mmsys_driver_data},
 	{ .compatible = "mediatek,mt8183-mmsys",
 	  .data = &mt8183_mmsys_driver_data},
 	{ .compatible = "mediatek,mt8186-mmsys",
@@ -459,6 +476,33 @@ static bool mtk_drm_find_mmsys_comp(struct mtk_drm_private *private, int comp_id
 	return false;
 }
 
+static int mtk_drm_check_overlay_domain(struct drm_device *drm)
+{
+	struct mtk_drm_private *priv = drm->dev_private;
+	struct device *ovl_2l = priv->ddp_comp[DDP_COMPONENT_OVL_2L0].dev;
+	struct device *ovl = priv->ddp_comp[DDP_COMPONENT_OVL0].dev;
+	struct iommu_domain *domain, *other;
+
+	if (!ovl_2l || !ovl)
+		return dev_err_probe(drm->dev, -ENODEV, "Both display overlays are required\n");
+
+	/*
+	 * Both overlays scan out buffers mapped for the first OVL. A
+	 * separate domain could give the same DMA address a different
+	 * mapping at the second overlay.
+	 */
+	domain = iommu_get_domain_for_dev(ovl_2l);
+	other = iommu_get_domain_for_dev(ovl);
+	if (!domain || !other) {
+		dev_info_once(drm->dev, "Waiting for MT6877 overlay DMA domains\n");
+		return -EPROBE_DEFER;
+	}
+	if (domain != other || !iommu_is_dma_domain(domain))
+		return dev_err_probe(drm->dev, -EINVAL, "Display overlays need one shared DMA domain\n");
+
+	return 0;
+}
+
 static int mtk_drm_kms_init(struct drm_device *drm)
 {
 	struct mtk_drm_private *private = drm->dev_private;
@@ -495,6 +539,12 @@ static int mtk_drm_kms_init(struct drm_device *drm)
 				component_unbind_all(private->all_drm_private[i]->dev, drm);
 			return ret;
 		}
+	}
+
+	if (private->data->shared_ovl_dma) {
+		ret = mtk_drm_check_overlay_domain(drm);
+		if (ret)
+			goto err_component_unbind;
 	}
 
 	/*
@@ -748,6 +798,8 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
 	  .data = (void *)MTK_DISP_MUTEX },
 	{ .compatible = "mediatek,mt8173-disp-mutex",
 	  .data = (void *)MTK_DISP_MUTEX },
+	{ .compatible = "mediatek,mt6877-disp-mutex",
+	  .data = (void *)MTK_DISP_MUTEX },
 	{ .compatible = "mediatek,mt8183-disp-mutex",
 	  .data = (void *)MTK_DISP_MUTEX },
 	{ .compatible = "mediatek,mt8186-disp-mutex",
@@ -774,6 +826,10 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
 	  .data = (void *)MTK_DISP_OVL },
 	{ .compatible = "mediatek,mt8195-disp-ovl",
 	  .data = (void *)MTK_DISP_OVL },
+	{ .compatible = "mediatek,mt6877-disp-ovl",
+	  .data = (void *)MTK_DISP_OVL },
+	{ .compatible = "mediatek,mt6877-disp-ovl-2l",
+	  .data = (void *)MTK_DISP_OVL_2L },
 	{ .compatible = "mediatek,mt8183-disp-ovl-2l",
 	  .data = (void *)MTK_DISP_OVL_2L },
 	{ .compatible = "mediatek,mt8192-disp-ovl-2l",
@@ -787,6 +843,8 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
 	{ .compatible = "mediatek,mt8173-disp-pwm",
 	  .data = (void *)MTK_DISP_PWM },
 	{ .compatible = "mediatek,mt2701-disp-rdma",
+	  .data = (void *)MTK_DISP_RDMA },
+	{ .compatible = "mediatek,mt6877-disp-rdma",
 	  .data = (void *)MTK_DISP_RDMA },
 	{ .compatible = "mediatek,mt8167-disp-rdma",
 	  .data = (void *)MTK_DISP_RDMA },
@@ -821,6 +879,8 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
 	{ .compatible = "mediatek,mt2701-dsi",
 	  .data = (void *)MTK_DSI },
 	{ .compatible = "mediatek,mt8173-dsi",
+	  .data = (void *)MTK_DSI },
+	{ .compatible = "mediatek,mt6877-dsi",
 	  .data = (void *)MTK_DSI },
 	{ .compatible = "mediatek,mt8183-dsi",
 	  .data = (void *)MTK_DSI },

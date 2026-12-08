@@ -106,6 +106,7 @@
 #define REG_MMU1_INVLD_PA			0x148
 #define REG_MMU0_INT_ID				0x150
 #define REG_MMU1_INT_ID				0x154
+#define F_MMU_INT_ID_COMM_ID_WID_4(a)		(((a) >> 9) & 0xf)
 #define F_MMU_INT_ID_COMM_ID(a)			(((a) >> 9) & 0x7)
 #define F_MMU_INT_ID_SUB_COMM_ID(a)		(((a) >> 7) & 0x3)
 #define F_MMU_INT_ID_COMM_ID_EXT(a)		(((a) >> 10) & 0x7)
@@ -169,6 +170,7 @@ enum mtk_iommu_plat {
 	M4U_MT2712,
 	M4U_MT6779,
 	M4U_MT6795,
+	M4U_MT6877,
 	M4U_MT8167,
 	M4U_MT8173,
 	M4U_MT8183,
@@ -503,6 +505,8 @@ static irqreturn_t mtk_iommu_isr(int irq, void *dev_id)
 	if (MTK_IOMMU_IS_TYPE(plat_data, MTK_IOMMU_TYPE_MM)) {
 		if (MTK_IOMMU_HAS_FLAG(plat_data, HAS_SUB_COMM_2BITS)) {
 			fault_larb = F_MMU_INT_ID_COMM_ID(regval);
+			if (plat_data->m4u_plat == M4U_MT6877)
+				fault_larb = F_MMU_INT_ID_COMM_ID_WID_4(regval);
 			sub_comm = F_MMU_INT_ID_SUB_COMM_ID(regval);
 			fault_port = F_MMU_INT_ID_PORT_ID(regval);
 		} else if (MTK_IOMMU_HAS_FLAG(plat_data, HAS_SUB_COMM_3BITS)) {
@@ -516,7 +520,10 @@ static irqreturn_t mtk_iommu_isr(int irq, void *dev_id)
 			fault_port = F_MMU_INT_ID_PORT_ID(regval);
 			fault_larb = F_MMU_INT_ID_LARB_ID(regval);
 		}
-		fault_larb = data->plat_data->larbid_remap[fault_larb][sub_comm];
+		if (fault_larb < MTK_LARB_COM_MAX)
+			fault_larb = plat_data->larbid_remap[fault_larb][sub_comm];
+		else
+			fault_larb = MTK_INVALID_LARBID;
 	}
 
 	if (!dom || report_iommu_fault(&dom->domain, bank->parent_dev, fault_iova,
@@ -570,12 +577,22 @@ static int mtk_iommu_get_iova_region_id(struct device *dev,
 	const u32 *rgn_larb_msk;
 	int i;
 
-	if (plat_data->iova_region_nr == 1)
+	if (plat_data->iova_region_nr == 1 && !plat_data->iova_region_larb_msk)
 		return 0;
 
+	if (!fwspec->num_ids)
+		return -EINVAL;
+
 	larbid = MTK_M4U_TO_LARB(fwspec->ids[0]);
-	for (i = 0; i < fwspec->num_ids; i++)
-		portidmsk |= BIT(MTK_M4U_TO_PORT(fwspec->ids[i]));
+	for (i = 0; i < fwspec->num_ids; i++) {
+		unsigned int id = fwspec->ids[i];
+
+		if (id > MTK_M4U_ID(MTK_LARB_NR_MAX - 1, 31) ||
+		    MTK_M4U_TO_LARB(id) != larbid)
+			return -EINVAL;
+
+		portidmsk |= BIT(MTK_M4U_TO_PORT(id));
+	}
 
 	for (i = 0; i < plat_data->iova_region_nr; i++) {
 		rgn_larb_msk = plat_data->iova_region_larb_msk[i];
@@ -814,6 +831,13 @@ static int mtk_iommu_map(struct iommu_domain *domain, unsigned long iova,
 {
 	struct mtk_iommu_domain *dom = to_mtk_domain(domain);
 
+	/* Acer stock reserves the first GiB of display IOVA space. */
+	if (dom->bank->parent_data->plat_data->m4u_plat == M4U_MT6877 &&
+	    (!pgsize || iova < domain->geometry.aperture_start ||
+	     iova > domain->geometry.aperture_end ||
+	     pgcount > (domain->geometry.aperture_end - iova + 1) / pgsize))
+		return -ERANGE;
+
 	/* The "4GB mode" M4U physically can not use the lower remap of Dram. */
 	if (dom->bank->parent_data->enable_4GB)
 		paddr |= BIT_ULL(32);
@@ -884,6 +908,10 @@ static struct iommu_device *mtk_iommu_probe_device(struct device *dev)
 
 	if (!MTK_IOMMU_IS_TYPE(data->plat_data, MTK_IOMMU_TYPE_MM))
 		return &data->iommu;
+
+	if (data->plat_data->m4u_plat == M4U_MT6877 &&
+	    mtk_iommu_get_iova_region_id(dev, data->plat_data) < 0)
+		return ERR_PTR(-EINVAL);
 
 	/*
 	 * Link the consumer device with the smi-larb device(supplier).
@@ -1002,7 +1030,14 @@ static struct iommu_group *mtk_iommu_device_group(struct device *dev)
 static int mtk_iommu_of_xlate(struct device *dev,
 			      const struct of_phandle_args *args)
 {
+	struct iommu_fwspec *fwspec = dev_iommu_fwspec_get(dev);
+	struct device_node *provider = to_of_node(fwspec->iommu_fwnode);
 	struct platform_device *m4updev;
+
+	if (provider != args->np &&
+	    (of_device_is_compatible(provider, "mediatek,mt6877-iommu-mm") ||
+	     of_device_is_compatible(args->np, "mediatek,mt6877-iommu-mm")))
+		return -EINVAL;
 
 	if (args->args_count != 1) {
 		dev_err(dev, "invalid #iommu-cells(%d) property for IOMMU\n",
@@ -1613,6 +1648,30 @@ static const unsigned int mt8192_larb_region_msk[MT8192_MULTI_REGION_NR_MAX][MTK
 	[5] = {[14] = BIT(4) | BIT(5)},		/* larb14 port4/5 */
 };
 
+static const struct mtk_iommu_iova_region mt6877_disp_region[] = {
+	{ .iova_base = SZ_1G, .size = SZ_4G - SZ_1G },
+};
+
+static const u32 mt6877_disp_ports[][MTK_LARB_NR_MAX] = {
+	{ [0] = GENMASK(5, 0), [1] = GENMASK(7, 0) },
+};
+
+static const struct mtk_iommu_plat_data mt6877_data = {
+	.m4u_plat = M4U_MT6877,
+	.flags = HAS_BCLK | OUT_ORDER_WR_EN | HAS_SUB_COMM_2BITS |
+		 WR_THROT_EN | IOVA_34_EN | PGTABLE_PA_35_EN |
+		 DCM_DISABLE | MTK_IOMMU_TYPE_MM,
+	.inv_sel_reg = REG_MMU_INV_SEL_GEN2,
+	/* Only the nonsecure display bank and its two larbs are supported. */
+	.banks_num = 1,
+	.banks_enable = { true },
+	.iova_region = mt6877_disp_region,
+	.iova_region_nr = ARRAY_SIZE(mt6877_disp_region),
+	.iova_region_larb_msk = mt6877_disp_ports,
+	.larbid_remap = {{0}, {1}, {4, 5}, {7}, {2}, {9, 11, 19, 20},
+			{0, 14, 16}, {0, 13, 18, 17}},
+};
+
 static const struct mtk_iommu_plat_data mt6893_data = {
 	.m4u_plat     = M4U_MT8192,
 	.flags        = HAS_BCLK | OUT_ORDER_WR_EN | HAS_SUB_COMM_2BITS |
@@ -1903,6 +1962,7 @@ static const struct of_device_id mtk_iommu_of_ids[] = {
 	{ .compatible = "mediatek,mt2712-m4u", .data = &mt2712_data},
 	{ .compatible = "mediatek,mt6779-m4u", .data = &mt6779_data},
 	{ .compatible = "mediatek,mt6795-m4u", .data = &mt6795_data},
+	{ .compatible = "mediatek,mt6877-iommu-mm", .data = &mt6877_data},
 	{ .compatible = "mediatek,mt6893-iommu-mm", .data = &mt6893_data},
 	{ .compatible = "mediatek,mt8167-m4u", .data = &mt8167_data},
 	{ .compatible = "mediatek,mt8173-m4u", .data = &mt8173_data},

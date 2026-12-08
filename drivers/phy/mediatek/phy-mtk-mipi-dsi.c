@@ -41,7 +41,8 @@ static int mtk_mipi_tx_power_on(struct phy *phy)
 		return ret;
 
 	/* Enable DSI Lane LDO outputs, disable pad tie low */
-	mipi_tx->driver_data->mipi_tx_enable_signal(phy);
+	if (mipi_tx->driver_data->mipi_tx_enable_signal)
+		mipi_tx->driver_data->mipi_tx_enable_signal(phy);
 	return 0;
 }
 
@@ -50,7 +51,8 @@ static int mtk_mipi_tx_power_off(struct phy *phy)
 	struct mtk_mipi_tx *mipi_tx = phy_get_drvdata(phy);
 
 	/* Enable pad tie low, disable DSI Lane LDO outputs */
-	mipi_tx->driver_data->mipi_tx_disable_signal(phy);
+	if (mipi_tx->driver_data->mipi_tx_disable_signal)
+		mipi_tx->driver_data->mipi_tx_disable_signal(phy);
 
 	/* Disable PLL and power down core */
 	clk_disable_unprepare(mipi_tx->pll_hw.clk);
@@ -148,6 +150,7 @@ static int mtk_mipi_tx_probe(struct platform_device *pdev)
 						  6000);
 	}
 
+	mipi_tx->dev = dev;
 	ref_clk_name = __clk_get_name(ref_clk);
 
 	ret = of_property_read_string(dev->of_node, "clock-output-names",
@@ -156,6 +159,12 @@ static int mtk_mipi_tx_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "Failed to read clock-output-names\n");
 
 	clk_init.ops = mipi_tx->driver_data->mipi_tx_clk_ops;
+
+	if (mipi_tx->driver_data->init) {
+		ret = mipi_tx->driver_data->init(mipi_tx);
+		if (ret)
+			return ret;
+	}
 
 	mipi_tx->pll_hw.init = &clk_init;
 	ret = devm_clk_hw_register(dev, &mipi_tx->pll_hw);
@@ -172,15 +181,15 @@ static int mtk_mipi_tx_probe(struct platform_device *pdev)
 	if (IS_ERR(phy_provider))
 		return PTR_ERR(phy_provider);
 
-	mipi_tx->dev = dev;
-
-	mtk_mipi_tx_get_calibration_datal(mipi_tx);
+	if (!mipi_tx->driver_data->init)
+		mtk_mipi_tx_get_calibration_datal(mipi_tx);
 
 	return devm_of_clk_add_hw_provider(dev, of_clk_hw_simple_get, &mipi_tx->pll_hw);
 }
 
 static const struct of_device_id mtk_mipi_tx_match[] = {
 	{ .compatible = "mediatek,mt2701-mipi-tx", .data = &mt2701_mipitx_data },
+	{ .compatible = "mediatek,mt6877-mipi-tx", .data = &mt6877_mipitx_data },
 	{ .compatible = "mediatek,mt8173-mipi-tx", .data = &mt8173_mipitx_data },
 	{ .compatible = "mediatek,mt8183-mipi-tx", .data = &mt8183_mipitx_data },
 	{ .compatible = "mediatek,mt8196-mipi-tx", .data = &mt8196_mipitx_data },

@@ -27,6 +27,7 @@ properties:
               - mediatek,mt6779-mmsys
               - mediatek,mt6795-mmsys
               - mediatek,mt6797-mmsys
+              - mediatek,mt6877-mmsys
               - mediatek,mt8167-mmsys
               - mediatek,mt8173-mmsys
               - mediatek,mt8183-mmsys
@@ -87,6 +88,12 @@ properties:
     $ref: /schemas/types.yaml#/definitions/phandle-array
     maxItems: 1
 
+  mediatek,pwr-regmap:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      SPM syscon used to read the MT6877 display power status before accessing
+      MMSYS clock gate registers.
+
   "#clock-cells":
     const: 1
 
@@ -120,6 +127,16 @@ properties:
           - endpoint@1
       - required:
           - endpoint@2
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: mediatek,mt6877-mmsys
+    then:
+      required:
+        - mediatek,pwr-regmap
 
 required:
   - compatible

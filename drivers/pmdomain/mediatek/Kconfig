@@ -26,6 +26,15 @@ config MTK_SCPSYS_PM_DOMAINS
 	  Control Processor System (SCPSYS) has several power management related
 	  tasks in the system.
 
+config MTK_SCPSYS_M3_DISPLAY
+	bool "Acer M3 MT6877 display power domain"
+	depends on OF && PM && COMMON_CLK
+	select MFD_SYSCON
+	select PM_GENERIC_DOMAINS
+	help
+	  Control the Acer M3 display island using its MT6877 SCPSYS and
+	  infracfg registers.
+
 config MTK_MFG_PM_DOMAIN
 	bool "MediaTek MFlexGraphics power domain"
 	default ARCH_MEDIATEK
