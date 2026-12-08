@@ -1259,6 +1259,15 @@ int get_md_img_type(void)
 	if (s_g_lk_load_img_status & LK_LOAD_MD_EN)
 		return md_type_at_lk;
 
+	if (IS_ENABLED(CONFIG_MTK_ECCCI_M3LITE_FIXTURE)) {
+		struct device_node *node __free(device_node) =
+			of_find_node_by_path("/mddriver");
+
+		/* NLWCG (5G/LTE/WCDMA/CDMA/GSM) in the image capability table. */
+		if (of_property_read_bool(node, "dtt,m3lite-modem-fixture"))
+			return 14;
+	}
+
 	return 0;
 }
 EXPORT_SYMBOL(get_md_img_type);
