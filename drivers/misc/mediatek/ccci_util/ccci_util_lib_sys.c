@@ -234,112 +234,19 @@ CCCI_ATTR(ft_info, 0444, &ccci_ft_inf_show, NULL);
 
 static ssize_t kcfg_setting_show(char *buf)
 {
-	unsigned int curr = 0;
-	int actual_write = 0;
-	char md_en;
-	char c_en;
+	bool enabled = get_modem_is_enabled();
+	int len;
 
-	if (get_modem_is_enabled())
-		md_en = '1';
-	else
-		md_en = '0';
-
-	/* MD enable setting part */
-	/* Reserve 16 byte to store size info */
-	actual_write = snprintf(&buf[curr],
-					4096 - 16 - curr,
-					"[modem num]:1\n");
-	if (actual_write < 0) {
-		CCCI_UTIL_ERR_MSG(
-			"%s-%d:snprintf fail,actual_write=%d\n",
-			__func__, __LINE__, actual_write);
-		actual_write = 0;
-	} else if (actual_write >= 4096 - 16 - curr)
-		actual_write = 4096 - 16 - curr - 1;
-	curr += actual_write;
-	/* Reserve 16 byte to store size info */
-	actual_write = snprintf(&buf[curr], 4096 - 16 - curr,
-		"[modem en]:%c\n", md_en);
-	if (actual_write < 0) {
-		CCCI_UTIL_ERR_MSG(
-			"%s-%d:snprintf fail,actual_write=%d\n",
-			__func__, __LINE__, actual_write);
-		actual_write = 0;
-	} else if (actual_write >= 4096 - 16 - curr)
-		actual_write = 4096 - 16 - curr - 1;
-	curr += actual_write;
-
-	/* ECCCI_C2K */
-	if (check_rat_at_md_img("C"))
-		c_en = '1';
-	else
-		c_en = '0';
-	actual_write = snprintf(&buf[curr],
-			4096 - curr, "[MTK_ECCCI_C2K]:%c\n", c_en);
-	if (actual_write < 0) {
-		CCCI_UTIL_ERR_MSG(
-			"%s-%d:snprintf fail,actual_write=%d\n",
-			__func__, __LINE__, actual_write);
-		actual_write = 0;
-	} else if (actual_write >= 4096 - curr)
-		actual_write = 4096 - curr - 1;
-	curr += actual_write;
-
-	/* ECCCI_FSM */
-	if (ccci_port_ver == 6)
-		/* FSM using v2 */
-		actual_write = snprintf(&buf[curr], 4096 - curr,
-			"[ccci_drv_ver]:V2\n");
-	else
-		actual_write = snprintf(&buf[curr], 4096 - curr,
-			"[ccci_drv_ver]:V1\n");
-	if (actual_write < 0) {
-		CCCI_UTIL_ERR_MSG(
-			"%s-%d:snprintf fail,actual_write=%d\n",
-			__func__, __LINE__, actual_write);
-		actual_write = 0;
-	} else if (actual_write >= 4096 - curr)
-		actual_write = 4096 - curr - 1;
-	curr += actual_write;
-
-	actual_write = snprintf(&buf[curr],
-		4096 - curr, "[MTK_MD_CAP]:%d\n", get_md_img_type());
-	if (actual_write > 0 && actual_write < (4096 - curr))
-		curr += actual_write;
-
-#ifdef MTK_TC10_FEATURE_SRIL
-#if IS_ENABLED(CONFIG_MTK_SRIL_SUPPORT)
-	actual_write = scnprintf(&buf[curr], 4096 - curr,
-		"[MTK_SRIL_SUPPORT]:1\n");
-#else
-	actual_write = scnprintf(&buf[curr], 4096 - curr,
-		"[MTK_SRIL_SUPPORT]:0\n");
-#endif
-	if (actual_write < 0) {
-		CCCI_UTIL_ERR_MSG(
-			"%s-%d:snprintf fail,actual_write=%d\n",
-			__func__, __LINE__, actual_write);
-		actual_write = 0;
-	} else if (actual_write >= 4096 - curr)
-		actual_write = 4096 - curr - 1;
-	curr += actual_write;
-#endif
-
-	/* Add total size to tail */
-	actual_write = snprintf(&buf[curr],
-		4096 - curr, "total:%d\n", curr);
-	if (actual_write < 0) {
-		CCCI_UTIL_ERR_MSG(
-			"%s-%d:snprintf fail,actual_write=%d\n",
-			__func__, __LINE__, actual_write);
-		actual_write = 0;
-	} else if (actual_write >= 4096 - curr)
-		actual_write = 4096 - curr - 1;
-	curr += actual_write;
-
-	CCCI_UTIL_INF_MSG("cfg_info_buffer size:%d\n",
-		curr);
-	return (ssize_t) curr;
+	/* Acer's Android 12 parser expects all five legacy modem slots. */
+	len = sysfs_emit(buf,
+			 "[modem num]:%d\n"
+			 "[modem en]:%d-0-0-0-0\n"
+			 "[MTK_ECCCI_C2K]:%d\n"
+			 "[ccci_drv_ver]:V%d\n"
+			 "[MTK_MD_CAP]:%d\n",
+			 enabled, enabled, !!check_rat_at_md_img("C"),
+			 ccci_port_ver == 6 ? 2 : 1, get_md_img_type());
+	return len + sysfs_emit_at(buf, len, "total:%d\n", len);
 }
 
 static ssize_t kcfg_setting_store(const char *buf, size_t count)
