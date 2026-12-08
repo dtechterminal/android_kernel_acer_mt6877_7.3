@@ -21,6 +21,7 @@ properties:
     oneOf:
       - enum:
           - mediatek,mt6873-spmi
+          - mediatek,mt6877-pmif
           - mediatek,mt8195-spmi
       - items:
           - enum:
