@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/cpufreq/mediatek,mt6877-dvfsp.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6877 MCUPM CPU performance domains
+
+maintainers:
+  - Codex <noreply@openai.com>
+
+description: |
+  The DVFSP shared SRAM contains the operating points, target indices, and
+  active indices for the CPU clusters. The MCUPM firmware is started by the
+  boot chain and uses the CPU DVFS channel in the mediatek,mcupm mailbox.
+  Domain 0 contains the six Cortex-A55 CPUs. Domain 1 contains the two
+  Cortex-A78 CPUs. The LK devinfo segment word selects the operating points
+  for the SoC's speed bin.
+
+properties:
+  compatible:
+    const: mediatek,mt6877-dvfsp
+
+  reg:
+    maxItems: 1
+
+  '#performance-domain-cells':
+    const: 1
+
+  nvmem-cells:
+    maxItems: 1
+
+  nvmem-cell-names:
+    const: segment
+
+required:
+  - compatible
+  - reg
+  - '#performance-domain-cells'
+  - nvmem-cells
+  - nvmem-cell-names
+
+additionalProperties: false
+
+examples:
+  - |
+    dvfsp: dvfs@11bc00 {
+        compatible = "mediatek,mt6877-dvfsp";
+        reg = <0x11bc00 0x1400>;
+        #performance-domain-cells = <1>;
+        nvmem-cells = <&segment>;
+        nvmem-cell-names = "segment";
+    };

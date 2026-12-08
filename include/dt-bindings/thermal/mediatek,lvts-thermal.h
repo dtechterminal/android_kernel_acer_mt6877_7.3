@@ -109,4 +109,7 @@
 #define MT8196_AP_BOT2                  6
 #define MT8196_AP_BOT3                  7
 
+/* Maximum valid sensor within each MT6877 LVTS provider. */
+#define MT6877_LVTS_DOMAIN_MAX		15
+
 #endif /* __MEDIATEK_LVTS_DT_H */

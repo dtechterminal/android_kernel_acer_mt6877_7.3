@@ -34,8 +34,22 @@ properties:
   "#io-channel-cells":
     const: 1
 
+  "#thermal-sensor-cells":
+    description: Calibrated MT6359 die-temperature sensor
+    const: 0
+
 required:
   - compatible
   - "#io-channel-cells"
+
+allOf:
+  - if:
+      not:
+        properties:
+          compatible:
+            const: mediatek,mt6359-auxadc
+    then:
+      properties:
+        "#thermal-sensor-cells": false
 
 additionalProperties: false

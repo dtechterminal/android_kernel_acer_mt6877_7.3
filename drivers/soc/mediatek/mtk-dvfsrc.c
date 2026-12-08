@@ -56,6 +56,8 @@
 
 #define MTK_SIP_DVFSRC_INIT		0x0
 #define MTK_SIP_DVFSRC_START		0x1
+#define MTK_SIP_VCOREFS_FW_STATUS	0x5
+#define MT6877_SPM_COMMON_SCENARIO	BIT(10)
 
 enum mtk_dvfsrc_bw_type {
 	DVFSRC_BW_AVG,
@@ -91,6 +93,7 @@ struct dvfsrc_soc_data {
 	const int *regs;
 	const u8 *bw_units;
 	const bool has_emi_ddr;
+	bool use_spm_vcorefs;
 	const struct dvfsrc_opp_desc *opps_desc;
 	size_t num_opp_desc;
 	u32 (*calc_dram_bw)(struct mtk_dvfsrc *dvfsrc, enum mtk_dvfsrc_bw_type type, u64 bw);
@@ -672,12 +675,24 @@ static int mtk_dvfsrc_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, PTR_ERR(dvfsrc->clk),
 				     "Couldn't get and enable DVFSRC clock\n");
 
-	arm_smccc_smc(MTK_SIP_DVFSRC_VCOREFS_CONTROL, MTK_SIP_DVFSRC_INIT,
-		      0, 0, 0, 0, 0, 0, &ares);
-	if (ares.a0)
-		return dev_err_probe(&pdev->dev, -EINVAL, "DVFSRC init failed: %lu\n", ares.a0);
-
-	dvfsrc->dram_type = ares.a1;
+	if (dvfsrc->dvd->use_spm_vcorefs) {
+		arm_smccc_smc(MTK_SIP_SPM_VCOREFS_ARGS, MTK_SIP_VCOREFS_FW_STATUS,
+			      0, 0, 0, 0, 0, 0, &ares);
+		if ((s32)ares.a0 < 0)
+			return dev_err_probe(&pdev->dev, -ENODEV, "SPM VCOREFS service unavailable\n");
+		arm_smccc_smc(MTK_SIP_SPM_VCOREFS_ARGS, MTK_SIP_DVFSRC_INIT,
+			      0, 0, 0, 0, 0, 0, &ares);
+		if ((s32)ares.a0 < 0)
+			return dev_err_probe(&pdev->dev, -EIO, "SPM VCOREFS init failed\n");
+		/* The 0x226 init has no DRAM-type return. MT6877 currently has one LP4 profile. */
+		dvfsrc->dram_type = 0;
+	} else {
+		arm_smccc_smc(MTK_SIP_DVFSRC_VCOREFS_CONTROL, MTK_SIP_DVFSRC_INIT,
+			      0, 0, 0, 0, 0, 0, &ares);
+		if (ares.a0)
+			return dev_err_probe(&pdev->dev, -EINVAL, "DVFSRC init failed: %lu\n", ares.a0);
+		dvfsrc->dram_type = ares.a1;
+	}
 	dev_dbg(&pdev->dev, "DRAM Type: %d\n", dvfsrc->dram_type);
 
 	/* Newer versions of the DVFSRC MCU have pre-programmed gear tables */
@@ -697,11 +712,17 @@ static int mtk_dvfsrc_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "Failed to populate child devices\n");
 
-	/* Everything is set up - make it run! */
-	arm_smccc_smc(MTK_SIP_DVFSRC_VCOREFS_CONTROL, MTK_SIP_DVFSRC_START,
-		      0, 0, 0, 0, 0, 0, &ares);
-	if (ares.a0 & BIT(0))
-		return dev_err_probe(&pdev->dev, -EINVAL, "Cannot start DVFSRC: %lu\n", ares.a0);
+	if (dvfsrc->dvd->use_spm_vcorefs) {
+		arm_smccc_smc(MTK_SIP_SPM_VCOREFS_ARGS, MTK_SIP_DVFSRC_START,
+			      MT6877_SPM_COMMON_SCENARIO, 0, 0, 0, 0, 0, &ares);
+		if ((s32)ares.a0 < 0)
+			return dev_err_probe(&pdev->dev, -EIO, "Cannot start SPM VCOREFS\n");
+	} else {
+		arm_smccc_smc(MTK_SIP_DVFSRC_VCOREFS_CONTROL, MTK_SIP_DVFSRC_START,
+			      0, 0, 0, 0, 0, 0, &ares);
+		if (ares.a0 & BIT(0))
+			return dev_err_probe(&pdev->dev, -EINVAL, "Cannot start DVFSRC: %lu\n", ares.a0);
+	}
 
 	return 0;
 }
@@ -758,6 +779,7 @@ static u32 dvfsrc_calc_dram_bw_mt6877(struct mtk_dvfsrc *dvfsrc,
 }
 
 static const struct dvfsrc_soc_data mt6877_data = {
+	.use_spm_vcorefs = true,
 	.opps_desc = dvfsrc_opp_mt6877_desc,
 	.num_opp_desc = ARRAY_SIZE(dvfsrc_opp_mt6877_desc),
 	.regs = dvfsrc_mt8195_regs,

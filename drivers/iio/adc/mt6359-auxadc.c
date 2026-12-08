@@ -11,10 +11,12 @@
 #include <linux/bits.h>
 #include <linux/cleanup.h>
 #include <linux/delay.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
+#include <linux/thermal.h>
 #include <linux/types.h>
 
 #include <linux/iio/iio.h>
@@ -25,6 +27,15 @@
 #include <dt-bindings/iio/adc/mediatek,mt6358-auxadc.h>
 #include <dt-bindings/iio/adc/mediatek,mt6359-auxadc.h>
 #include <dt-bindings/iio/adc/mediatek,mt6363-auxadc.h>
+
+#define MT6359_AUXADC_DIG_3_ELR8		0x11e8
+#define MT6359_AUXADC_DIG_3_ELR9		0x11ea
+#define MT6359_TEMP_CAL_SLOPE_ID		BIT(0)
+#define MT6359_TEMP_CAL_SLOPE		GENMASK(6, 1)
+#define MT6359_TEMP_CAL_SIGN		BIT(7)
+#define MT6359_TEMP_CAL_DEGC		GENMASK(13, 8)
+#define MT6359_TEMP_CAL_VALID		BIT(14)
+#define MT6359_TEMP_CAL_VTS		GENMASK(12, 0)
 
 #define AUXADC_AVG_TIME_US		10
 #define AUXADC_POLL_DELAY_US		100
@@ -112,6 +123,8 @@ struct mt6359_auxadc {
 	const struct mtk_pmic_auxadc_info *chip_info;
 	struct mutex lock;
 	bool timed_out;
+	int temp_intercept;
+	int temp_divisor;
 };
 
 /**
@@ -819,6 +832,65 @@ static const struct iio_info mt6359_auxadc_iio_info = {
 	.read_raw = mt6359_auxadc_read_raw,
 };
 
+static int mt6359_die_get_temp(struct thermal_zone_device *zone, int *temp)
+{
+	struct iio_dev *iio = thermal_zone_device_priv(zone);
+	struct mt6359_auxadc *adc = iio_priv(iio);
+	const struct iio_chan_spec *chan = &mt6359_auxadc_channels[MT6359_AUXADC_CHIP_TEMP];
+	int raw, unused, millivolts;
+	int ret = mt6359_auxadc_read_raw(iio, chan, &raw, &unused, IIO_CHAN_INFO_RAW);
+
+	if (ret < 0)
+		return ret;
+
+	millivolts = raw * adc->chip_info->vref_mV >> chan->scan_type.realbits;
+	*temp = adc->temp_intercept - millivolts * 1000000 / adc->temp_divisor;
+	if (*temp < -50000 || *temp > 150000)
+		return -EAGAIN;
+	return 0;
+}
+
+static const struct thermal_zone_device_ops mt6359_die_ops = {
+	.get_temp = mt6359_die_get_temp,
+};
+
+static int mt6359_auxadc_register_thermal(struct device *dev, struct iio_dev *iio)
+{
+	struct mt6359_auxadc *adc = iio_priv(iio);
+	struct thermal_zone_device *zone;
+	unsigned int trim, voltage;
+	int slope = 0, degc = 50, vts = 1600;
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_THERMAL_OF) || adc->chip_info != &mt6359_chip_info ||
+	    !device_property_present(dev, "#thermal-sensor-cells"))
+		return 0;
+
+	ret = regmap_read(adc->regmap, MT6359_AUXADC_DIG_3_ELR8, &trim);
+	if (ret)
+		return ret;
+	if (trim & MT6359_TEMP_CAL_VALID) {
+		ret = regmap_read(adc->regmap, MT6359_AUXADC_DIG_3_ELR9, &voltage);
+		if (ret)
+			return ret;
+		vts = FIELD_GET(MT6359_TEMP_CAL_VTS, voltage);
+		degc = FIELD_GET(MT6359_TEMP_CAL_DEGC, trim);
+		if (degc < 38 || degc > 60)
+			degc = 53;
+		if (trim & MT6359_TEMP_CAL_SLOPE_ID)
+			slope = FIELD_GET(MT6359_TEMP_CAL_SLOPE, trim);
+		if (trim & MT6359_TEMP_CAL_SIGN)
+			slope = -slope;
+	}
+
+	/* MT6359P trim is expressed in half-degrees and 12-bit ADC codes. */
+	adc->temp_intercept = degc * 500 + div_s64((s64)(vts * 1800 / 4096) * 1000000,
+					   1681 + 10 * slope);
+	adc->temp_divisor = 1681 + slope;
+	zone = devm_thermal_of_zone_register(dev, 0, iio, &mt6359_die_ops);
+	return PTR_ERR_OR_ZERO(zone);
+}
+
 static int mt6359_auxadc_probe(struct platform_device *pdev)
 {
 	const struct mtk_pmic_auxadc_info *chip_info;
@@ -877,7 +949,7 @@ static int mt6359_auxadc_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to register iio device\n");
 
-	return 0;
+	return mt6359_auxadc_register_thermal(dev, indio_dev);
 }
 
 static const struct of_device_id mt6359_auxadc_of_match[] = {

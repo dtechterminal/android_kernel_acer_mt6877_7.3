@@ -14,6 +14,7 @@
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
+#include <linux/thermal.h>
 
 #define MT6359P_FGADC_CON1	0x0d0a
 #define MT6359P_FG_CURRENT_OUT	0x0d8a
@@ -24,6 +25,7 @@
 #define MT6359P_BAT_ABSENT	BIT(1)
 
 struct mt6359p_gauge {
+	struct power_supply_desc desc;
 	struct device *dev;
 	struct regmap *regmap;
 	struct iio_channel *voltage;
@@ -232,6 +234,21 @@ static const struct power_supply_desc mt6359p_gauge_desc = {
 	.get_property = mt6359p_gauge_get_property,
 };
 
+static int mt6359p_gauge_zone_get_temp(struct thermal_zone_device *zone, int *temp)
+{
+	struct mt6359p_gauge *gauge = thermal_zone_device_priv(zone);
+	int decicelsius;
+	int ret = mt6359p_read_temp(gauge, &decicelsius);
+
+	if (!ret)
+		*temp = decicelsius * 100;
+	return ret;
+}
+
+static const struct thermal_zone_device_ops mt6359p_gauge_zone_ops = {
+	.get_temp = mt6359p_gauge_zone_get_temp,
+};
+
 static int mt6359p_gauge_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -280,8 +297,19 @@ static int mt6359p_gauge_probe(struct platform_device *pdev)
 
 	config.drv_data = gauge;
 	config.fwnode = dev_fwnode(dev);
-	psy = devm_power_supply_register(dev, &mt6359p_gauge_desc, &config);
-	return PTR_ERR_OR_ZERO(psy);
+	gauge->desc = mt6359p_gauge_desc;
+	gauge->desc.no_thermal = IS_ENABLED(CONFIG_THERMAL_OF) && gauge->ntc &&
+				 device_property_present(dev, "#thermal-sensor-cells");
+	psy = devm_power_supply_register(dev, &gauge->desc, &config);
+	if (IS_ERR(psy))
+		return PTR_ERR(psy);
+	if (gauge->desc.no_thermal) {
+		struct thermal_zone_device *zone;
+
+		zone = devm_thermal_of_zone_register(dev, 0, gauge, &mt6359p_gauge_zone_ops);
+		return PTR_ERR_OR_ZERO(zone);
+	}
+	return 0;
 }
 
 static const struct of_device_id mt6359p_gauge_of_match[] = {

@@ -1724,7 +1724,8 @@ config HAVE_UID16
 	bool
 
 config SYSCTL_EXCEPTION_TRACE
-	bool
+	bool "Expose the exception-trace sysctl" if ARM64
+	default y if ARM64
 	help
 	  Enable support for /proc/sys/debug/exception-trace.
 

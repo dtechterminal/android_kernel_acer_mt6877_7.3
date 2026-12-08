@@ -129,6 +129,14 @@ config ARM_MEDIATEK_CPUFREQ
 	help
 	  This adds the CPUFreq driver support for MediaTek SoCs.
 
+config ARM_MEDIATEK_MCUPM_CPUFREQ
+	bool "MediaTek MT6877 MCUPM CPUFreq"
+	depends on ARCH_MEDIATEK && OF && NVMEM
+	select ENERGY_MODEL
+	help
+	  Use the stock MCUPM SRAM and IPI interfaces for MT6877 CPU
+	  performance domains. The bootloader must start the MCU.
+
 config ARM_MEDIATEK_CPUFREQ_HW
 	tristate "MediaTek CPUFreq HW driver"
 	depends on ARCH_MEDIATEK || COMPILE_TEST
