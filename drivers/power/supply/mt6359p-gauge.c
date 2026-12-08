@@ -27,9 +27,12 @@ struct mt6359p_gauge {
 	struct device *dev;
 	struct regmap *regmap;
 	struct iio_channel *voltage;
-	struct iio_channel *temp;
+	struct iio_channel *ntc;
+	struct iio_channel *ntc_ref;
 	struct mutex latch_lock;
 	u32 shunt_uohm;
+	u32 ntc_pullup_ohms;
+	u32 ntc_comp_uohm;
 };
 
 static int mt6359p_read_current(struct mt6359p_gauge *gauge, int *current_ua)
@@ -79,29 +82,67 @@ unlock:
 
 static int mt6359p_read_voltage(struct mt6359p_gauge *gauge, int *voltage_uv)
 {
-	int raw, ret;
+	int ret;
 
-	ret = iio_read_channel_raw(gauge->voltage, &raw);
-	if (ret < 0)
-		return ret;
-
-	/* MT6359 VBAT impedance ADC, 15 bits, 1.8 V reference, divider 7/2. */
-	*voltage_uv = div_s64((s64)(raw & GENMASK(14, 0)) * 3150000, BIT(15));
-	return 0;
+	/* The ADC provides mV. Request µV without truncating the conversion. */
+	ret = iio_read_channel_processed_scale(gauge->voltage, voltage_uv, 1000);
+	return ret < 0 ? ret : 0;
 }
+
+/* Stock MT6877 10 kΩ battery NTC, -40 to 60 °C in five-degree steps. */
+static const unsigned int mt6359p_ntc_ohms[] = {
+	195652, 148171, 113347, 87559, 68237, 53650, 42506,
+	33892, 27219, 22021, 17926, 14674, 12081, 10000, 8315,
+	6948, 5834, 4917, 4161, 3535, 3014,
+};
 
 static int mt6359p_read_temp(struct mt6359p_gauge *gauge, int *temp_dc)
 {
-	int milli_c, ret;
+	int sense_uv, reference_uv, current_ua, ret;
+	unsigned int resistance, i;
+	s64 compensated;
 
-	if (!gauge->temp)
+	if (!gauge->ntc)
 		return -ENODATA;
 
-	ret = iio_read_channel_processed(gauge->temp, &milli_c);
+	ret = iio_read_channel_processed_scale(gauge->ntc, &sense_uv, 1000);
 	if (ret < 0)
 		return ret;
-	*temp_dc = milli_c / 100;
-	return 0;
+	ret = iio_read_channel_processed_scale(gauge->ntc_ref, &reference_uv, 1000);
+	if (ret < 0)
+		return ret;
+	if (reference_uv < 2500000 || reference_uv > 3000000 ||
+	    sense_uv <= 0 || sense_uv >= reference_uv)
+		return -ERANGE;
+
+	ret = mt6359p_read_current(gauge, &current_ua);
+	if (ret)
+		return ret;
+
+	/* Stock compensates both legs by the same shunt-side voltage drop. */
+	compensated = sense_uv - div_s64((s64)current_ua * gauge->ntc_comp_uohm,
+					       1000000);
+	if (compensated <= 0)
+		return -ERANGE;
+	resistance = min_t(u64, UINT_MAX,
+			   div_u64(compensated * gauge->ntc_pullup_ohms,
+				   reference_uv - sense_uv));
+	if (resistance > mt6359p_ntc_ohms[0] ||
+	    resistance < mt6359p_ntc_ohms[ARRAY_SIZE(mt6359p_ntc_ohms) - 1])
+		return -ERANGE;
+
+	for (i = 1; i < ARRAY_SIZE(mt6359p_ntc_ohms); i++) {
+		unsigned int cold = mt6359p_ntc_ohms[i - 1];
+		unsigned int hot = mt6359p_ntc_ohms[i];
+
+		if (resistance < hot)
+			continue;
+		*temp_dc = -400 + (int)(i - 1) * 50 +
+			(int)DIV_ROUND_CLOSEST((cold - resistance) * 50, cold - hot);
+		return 0;
+	}
+
+	return -ERANGE;
 }
 
 static int mt6359p_read_capacity(struct mt6359p_gauge *gauge,
@@ -218,10 +259,23 @@ static int mt6359p_gauge_probe(struct platform_device *pdev)
 	gauge->voltage = devm_iio_channel_get(dev, "battery-voltage");
 	if (IS_ERR(gauge->voltage))
 		return dev_err_probe(dev, PTR_ERR(gauge->voltage), "Missing voltage channel\n");
-	if (of_property_match_string(dev->of_node, "io-channel-names", "battery-temperature") >= 0) {
-		gauge->temp = devm_iio_channel_get(dev, "battery-temperature");
-		if (IS_ERR(gauge->temp))
-			return dev_err_probe(dev, PTR_ERR(gauge->temp), "Missing temperature channel\n");
+	if (device_property_present(dev, "mediatek,ntc-pull-up-ohms")) {
+		ret = device_property_read_u32(dev, "mediatek,ntc-pull-up-ohms",
+					       &gauge->ntc_pullup_ohms);
+		if (ret || !gauge->ntc_pullup_ohms || gauge->ntc_pullup_ohms > 1000000)
+			return dev_err_probe(dev, ret ?: -EINVAL, "Invalid NTC pull-up\n");
+
+		device_property_read_u32(dev, "mediatek,ntc-compensation-micro-ohms",
+					 &gauge->ntc_comp_uohm);
+		if (gauge->ntc_comp_uohm > 1000000)
+			return dev_err_probe(dev, -EINVAL, "Invalid NTC compensation\n");
+
+		gauge->ntc = devm_iio_channel_get(dev, "battery-ntc");
+		if (IS_ERR(gauge->ntc))
+			return dev_err_probe(dev, PTR_ERR(gauge->ntc), "Missing NTC channel\n");
+		gauge->ntc_ref = devm_iio_channel_get(dev, "battery-ntc-reference");
+		if (IS_ERR(gauge->ntc_ref))
+			return dev_err_probe(dev, PTR_ERR(gauge->ntc_ref), "Missing NTC reference\n");
 	}
 
 	config.drv_data = gauge;

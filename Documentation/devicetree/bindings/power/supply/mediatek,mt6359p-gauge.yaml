@@ -17,6 +17,21 @@ description:
 
 allOf:
   - $ref: power-supply.yaml#
+  - if:
+      required:
+        - mediatek,ntc-pull-up-ohms
+    then:
+      properties:
+        io-channels:
+          minItems: 3
+        io-channel-names:
+          minItems: 3
+    else:
+      properties:
+        io-channels:
+          maxItems: 1
+        io-channel-names:
+          maxItems: 1
 
 properties:
   compatible:
@@ -26,17 +41,29 @@ properties:
     minItems: 1
     items:
       - description: MT6359 PMIC battery voltage channel
-      - description: Optional processed battery temperature in millicelsius
+      - description: Optional 10 kΩ thermistor voltage from the PMIC AUXADC
+      - description: Optional measured pull-up voltage from the PMIC AUXADC
 
   io-channel-names:
     minItems: 1
     items:
       - const: battery-voltage
-      - const: battery-temperature
+      - const: battery-ntc
+      - const: battery-ntc-reference
 
   shunt-resistor-micro-ohms:
     minimum: 1
     maximum: 100000
+
+  mediatek,ntc-pull-up-ohms:
+    description: Pull-up resistor for the 10 kΩ battery thermistor
+    minimum: 1
+    maximum: 1000000
+
+  mediatek,ntc-compensation-micro-ohms:
+    description: Series resistance used to compensate the thermistor voltage
+    minimum: 0
+    maximum: 1000000
 
   mediatek,charger-supply:
     $ref: /schemas/types.yaml#/definitions/phandle
