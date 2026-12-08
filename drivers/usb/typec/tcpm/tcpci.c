@@ -10,6 +10,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/property.h>
@@ -38,6 +39,8 @@ struct tcpci {
 
 	struct regmap *regmap;
 	unsigned int alert_mask;
+	struct mutex alert_lock;
+	bool hw_alerts_enabled;
 	unsigned int rx_type_mask;
 
 	bool controls_vbus;
@@ -72,6 +75,29 @@ static int tcpci_write16(struct tcpci *tcpci, unsigned int reg, u16 val)
 {
 	return regmap_raw_write(tcpci->regmap, reg, &val, sizeof(u16));
 }
+
+/*
+ * IRQ owners enable hardware alerts after installing their handler.
+ * Keep that selection across TCPC resets handled by tcpci_init().
+ */
+int tcpci_set_alerts(struct tcpci *tcpci, bool enable)
+{
+	int ret;
+
+	mutex_lock(&tcpci->alert_lock);
+	if (enable && !tcpci->alert_mask) {
+		ret = -EIO;
+	} else {
+		ret = tcpci_write16(tcpci, TCPC_ALERT_MASK,
+				    enable ? tcpci->alert_mask : 0);
+		if (!enable || !ret)
+			tcpci->hw_alerts_enabled = enable;
+	}
+	mutex_unlock(&tcpci->alert_lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(tcpci_set_alerts);
 
 static int tcpci_check_std_output_cap(struct regmap *regmap, u8 mask)
 {
@@ -710,9 +736,13 @@ static int tcpci_init(struct tcpc_dev *tcpc)
 			return ret;
 	}
 
-	tcpci->alert_mask = reg;
+	mutex_lock(&tcpci->alert_lock);
+	WRITE_ONCE(tcpci->alert_mask, reg);
+	ret = tcpci->hw_alerts_enabled ?
+		tcpci_write16(tcpci, TCPC_ALERT_MASK, reg) : 0;
+	mutex_unlock(&tcpci->alert_lock);
 
-	return 0;
+	return ret;
 }
 
 irqreturn_t tcpci_irq(struct tcpci *tcpci)
@@ -723,7 +753,7 @@ irqreturn_t tcpci_irq(struct tcpci *tcpci)
 	unsigned int raw;
 
 	tcpci_read16(tcpci, TCPC_ALERT, &status);
-	irq_ret = status & tcpci->alert_mask;
+	irq_ret = status & READ_ONCE(tcpci->alert_mask);
 
 process_status:
 	/*
@@ -807,7 +837,7 @@ process_status:
 
 	tcpci_read16(tcpci, TCPC_ALERT, &status);
 
-	if (status & tcpci->alert_mask)
+	if (status & READ_ONCE(tcpci->alert_mask))
 		goto process_status;
 
 	return IRQ_RETVAL(irq_ret);
@@ -854,6 +884,7 @@ struct tcpci *tcpci_register_port(struct device *dev, struct tcpci_data *data)
 	tcpci->dev = dev;
 	tcpci->data = data;
 	tcpci->regmap = data->regmap;
+	mutex_init(&tcpci->alert_lock);
 
 	tcpci->tcpc.init = tcpci_init;
 	tcpci->tcpc.get_vbus = tcpci_get_vbus;

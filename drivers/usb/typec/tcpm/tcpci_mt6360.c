@@ -136,6 +136,14 @@ static irqreturn_t mt6360_irq(int irq, void *dev_id)
 	return tcpci_irq(mti->tcpci);
 }
 
+static void mt6360_tcpc_stop(struct mt6360_tcpc_info *mti)
+{
+	disable_irq(mti->irq);
+	if (tcpci_set_alerts(mti->tcpci, false))
+		dev_warn(mti->dev, "Failed to mask TCPC alerts\n");
+	tcpci_unregister_port(mti->tcpci);
+}
+
 static int mt6360_tcpc_probe(struct platform_device *pdev)
 {
 	struct mt6360_tcpc_info *mti;
@@ -172,6 +180,12 @@ static int mt6360_tcpc_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+	ret = tcpci_set_alerts(mti->tcpci, true);
+	if (ret) {
+		mt6360_tcpc_stop(mti);
+		return dev_err_probe(mti->dev, ret, "Failed to enable TCPC alerts\n");
+	}
+
 	device_init_wakeup(&pdev->dev, true);
 	platform_set_drvdata(pdev, mti);
 
@@ -182,8 +196,7 @@ static void mt6360_tcpc_remove(struct platform_device *pdev)
 {
 	struct mt6360_tcpc_info *mti = platform_get_drvdata(pdev);
 
-	disable_irq(mti->irq);
-	tcpci_unregister_port(mti->tcpci);
+	mt6360_tcpc_stop(mti);
 }
 
 static int __maybe_unused mt6360_tcpc_suspend(struct device *dev)
