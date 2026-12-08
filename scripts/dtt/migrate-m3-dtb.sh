@@ -79,12 +79,11 @@ fdtput -tx "$dtb" "$spmi" clocks "${clk[@]:0:4}" "${clk[@]:10:2}"
 fdtput -ts "$dtb" "$spmi" clock-names pmif_sys_ck pmif_tmr_ck spmimst_clk_mux
 fdtput -d "$dtb" "$spmi" interrupts interrupt-names irq_event_en swinf_ch_start ap_swinf_no grpid
 
-# Change the endpoint and rail bindings while preserving the stock disabled state.
+# Change the endpoint and rail bindings while preserving each endpoint status.
 for sid in 3 6; do
     endpoint="$spmi/mt6315@$sid"
     legacy="$endpoint/mt6315_${sid}_regulator"
     target="$endpoint/regulators"
-    test "$(fdtget -ts "$dtb" "$endpoint" status)" = disabled
     fdtput -ts "$dtb" "$endpoint" compatible mediatek,mt6315-regulator
     fdtput -tx "$dtb" "$endpoint" reg "$sid" 0
     fdtput -d "$dtb" "$endpoint" '#address-cells' '#size-cells'
