@@ -9,7 +9,8 @@
  * /proc/m3_boot_guard once the boot has been verified; that restores the
  * previous nibble and stops the timer. If nobody confirms the boot within
  * m3_boot_guard.timeout seconds, the kernel restarts into fastboot.
- * m3_boot_guard.timeout=0 leaves the guard unarmed.
+ * m3_boot_guard.timeout=0 leaves the guard unarmed. A privileged write
+ * of "reboot" requests fastboot for restoration after a verified boot.
  */
 
 #define pr_fmt(fmt) "m3_boot_guard: " fmt
@@ -126,14 +127,28 @@ static ssize_t guard_write(struct file *file, const char __user *buf,
 			   size_t count, loff_t *ppos)
 {
 	unsigned long flags;
-	char cmd[4];
+	char cmd[sizeof("reboot\n")];
 	bool disarmed = false;
 
-	if (count != 2 && count != 3)
+	if (!count || count >= sizeof(cmd))
 		return -EINVAL;
 	if (copy_from_user(cmd, buf, count))
 		return -EFAULT;
 	cmd[count] = '\0';
+	if (!strcmp(cmd, "reboot") || !strcmp(cmd, "reboot\n")) {
+		raw_spin_lock_irqsave(&rgu_lock, flags);
+		if (guard_state == GUARD_EXPIRED) {
+			raw_spin_unlock_irqrestore(&rgu_lock, flags);
+			return -EBUSY;
+		}
+		guard_state = GUARD_EXPIRED;
+		set_boot_mode(BOOT_MODE_BOOTLOADER);
+		raw_spin_unlock_irqrestore(&rgu_lock, flags);
+		complete(&confirmed);
+		pr_info("restore requested, restarting to fastboot\n");
+		kernel_restart("bootloader");
+		return -EIO;
+	}
 	if (strcmp(cmd, "ok") && strcmp(cmd, "ok\n"))
 		return -EINVAL;
 
