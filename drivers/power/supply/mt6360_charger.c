@@ -702,15 +702,20 @@ static void mt6360_handle_chrdet_ext_evt(struct mt6360_chg_info *mci)
 	if (!pwr_rdy) {
 		mci->psy_usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 		power_supply_changed(mci->psy);
-
+		if (mci->battery) {
+			mutex_lock(&mci->window_lock);
+			mci->window.safety_stop = false;
+			mutex_unlock(&mci->window_lock);
+		}
 	}
 	ret = regmap_update_bits(mci->regmap,
 				 MT6360_PMU_DEVICE_TYPE,
 				 MT6360_USBCHGEN_MASK,
 				 pwr_rdy ? MT6360_USBCHGEN_MASK : 0);
-	if (ret < 0)
-		goto out;
-	mci->bc12_en = pwr_rdy;
+	if (!ret)
+		mci->bc12_en = pwr_rdy;
+	if (mci->battery)
+		mod_delayed_work(system_percpu_wq, &mci->window_work, 0);
 out:
 	mutex_unlock(&mci->chgdet_lock);
 }
@@ -721,9 +726,6 @@ static void mt6360_chrdet_work(struct work_struct *work)
 				     work, struct mt6360_chg_info, chrdet_work);
 
 	mt6360_handle_chrdet_ext_evt(mci);
-
-	if (mci->battery)
-		mod_delayed_work(system_wq, &mci->window_work, 0);
 }
 
 static irqreturn_t mt6360_pmu_chrdet_ext_evt_handler(int irq, void *data)
@@ -973,7 +975,7 @@ static ssize_t mt6360_charge_level_store(struct device *dev,
 	mci->window.stop = stop;
 	mutex_unlock(&mci->window_lock);
 
-	mod_delayed_work(system_wq, &mci->window_work, 0);
+	mod_delayed_work(system_percpu_wq, &mci->window_work, 0);
 	return count;
 }
 
@@ -1141,7 +1143,7 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 					       mt6360_remove_window_groups, mci);
 		if (ret)
 			return ret;
-		mod_delayed_work(system_wq, &mci->window_work, 0);
+		mod_delayed_work(system_percpu_wq, &mci->window_work, 0);
 	}
 	schedule_work(&mci->chrdet_work);
 
