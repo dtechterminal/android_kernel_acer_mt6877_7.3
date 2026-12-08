@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * MT6359P battery telemetry. The fuel-gauge latch and signed current
+ * conversion follow the Acer 4.19 and Motorola 6.6 MT6359P drivers.
+ */
+#include <linux/bitfield.h>
+#include <linux/iio/consumer.h>
+#include <linux/math64.h>
+#include <linux/mfd/mt6397/core.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/power_supply.h>
+#include <linux/property.h>
+#include <linux/regmap.h>
+
+#define MT6359P_FGADC_CON1	0x0d0a
+#define MT6359P_FG_CURRENT_OUT	0x0d8a
+#define MT6359P_BATON		0x0e0a
+#define MT6359P_FG_LATCHED	BIT(15)
+#define MT6359P_FG_CLEAR	BIT(3)
+#define MT6359P_FG_READ		BIT(0)
+#define MT6359P_BAT_ABSENT	BIT(1)
+
+struct mt6359p_gauge {
+	struct device *dev;
+	struct regmap *regmap;
+	struct iio_channel *voltage;
+	struct iio_channel *temp;
+	struct mutex latch_lock;
+	u32 shunt_uohm;
+};
+
+static int mt6359p_read_current(struct mt6359p_gauge *gauge, int *current_ua)
+{
+	struct regmap *map = gauge->regmap;
+	unsigned int data, status;
+	int ret, clear_ret, release_ret;
+	s32 counts;
+
+	mutex_lock(&gauge->latch_lock);
+	ret = regmap_update_bits(map, MT6359P_FGADC_CON1,
+				 MT6359P_FG_CLEAR | MT6359P_FG_READ, MT6359P_FG_READ);
+	if (ret)
+		goto unlock;
+
+	ret = regmap_read_poll_timeout(map, MT6359P_FGADC_CON1, status,
+				       status & MT6359P_FG_LATCHED, 100, 20000);
+	if (!ret)
+		ret = regmap_read(map, MT6359P_FG_CURRENT_OUT, &data);
+
+	clear_ret = regmap_update_bits(map, MT6359P_FGADC_CON1,
+				       MT6359P_FG_CLEAR | MT6359P_FG_READ,
+				       MT6359P_FG_CLEAR);
+	if (!clear_ret)
+		clear_ret = regmap_read_poll_timeout(map, MT6359P_FGADC_CON1,
+						     status,
+						     !(status & MT6359P_FG_LATCHED),
+						     100, 20000);
+	release_ret = regmap_update_bits(map, MT6359P_FGADC_CON1,
+					 MT6359P_FG_CLEAR | MT6359P_FG_READ, 0);
+	if (!ret)
+		ret = clear_ret ?: release_ret;
+	if (ret)
+		goto unlock;
+
+	/* One's complement. A 5 mΩ shunt gives 610.352 µA per count. */
+	counts = data & GENMASK(15, 0);
+	if (counts & BIT(15))
+		counts -= 0xffff;
+	*current_ua = div_s64((s64)counts * 610352 * 5000,
+			      gauge->shunt_uohm * 1000);
+
+unlock:
+	mutex_unlock(&gauge->latch_lock);
+	return ret;
+}
+
+static int mt6359p_read_voltage(struct mt6359p_gauge *gauge, int *voltage_uv)
+{
+	int raw, ret;
+
+	ret = iio_read_channel_raw(gauge->voltage, &raw);
+	if (ret < 0)
+		return ret;
+
+	/* MT6359 VBAT impedance ADC, 15 bits, 1.8 V reference, divider 7/2. */
+	*voltage_uv = div_s64((s64)(raw & GENMASK(14, 0)) * 3150000, BIT(15));
+	return 0;
+}
+
+static int mt6359p_read_temp(struct mt6359p_gauge *gauge, int *temp_dc)
+{
+	int milli_c, ret;
+
+	if (!gauge->temp)
+		return -ENODATA;
+
+	ret = iio_read_channel_processed(gauge->temp, &milli_c);
+	if (ret < 0)
+		return ret;
+	*temp_dc = milli_c / 100;
+	return 0;
+}
+
+static int mt6359p_read_capacity(struct mt6359p_gauge *gauge,
+				struct power_supply_battery_info *info, int *capacity)
+{
+	int voltage, current_ua, temp, ret, ocv;
+	s64 compensated;
+
+	if (!info || info->factory_internal_resistance_uohm <= 0)
+		return -ENODATA;
+
+	ret = mt6359p_read_voltage(gauge, &voltage);
+	if (ret)
+		return ret;
+	ret = mt6359p_read_current(gauge, &current_ua);
+	if (ret)
+		return ret;
+	ret = mt6359p_read_temp(gauge, &temp);
+	if (ret)
+		return ret;
+
+	compensated = voltage -
+		div_s64((s64)current_ua * info->factory_internal_resistance_uohm,
+			1000000);
+	ocv = clamp_t(s64, compensated, 0, INT_MAX);
+	ret = power_supply_batinfo_ocv2cap(info, ocv, temp / 10);
+	if (ret < 0)
+		return ret;
+	*capacity = ret;
+	return 0;
+}
+
+static int mt6359p_gauge_get_property(struct power_supply *psy,
+				      enum power_supply_property prop,
+				      union power_supply_propval *val)
+{
+	struct mt6359p_gauge *gauge = power_supply_get_drvdata(psy);
+	struct power_supply *charger;
+	unsigned int status;
+	int ret;
+
+	switch (prop) {
+	case POWER_SUPPLY_PROP_TECHNOLOGY:
+		val->intval = POWER_SUPPLY_TECHNOLOGY_LIPO;
+		return 0;
+	case POWER_SUPPLY_PROP_PRESENT:
+		ret = regmap_read(gauge->regmap, MT6359P_BATON, &status);
+		if (!ret)
+			val->intval = !(status & MT6359P_BAT_ABSENT);
+		return ret;
+	case POWER_SUPPLY_PROP_CURRENT_NOW:
+		return mt6359p_read_current(gauge, &val->intval);
+	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+		return mt6359p_read_voltage(gauge, &val->intval);
+	case POWER_SUPPLY_PROP_TEMP:
+		return mt6359p_read_temp(gauge, &val->intval);
+	case POWER_SUPPLY_PROP_CAPACITY:
+		return mt6359p_read_capacity(gauge, psy->battery_info, &val->intval);
+	case POWER_SUPPLY_PROP_STATUS:
+		charger = power_supply_get_by_reference(dev_fwnode(gauge->dev),
+							"mediatek,charger-supply");
+		if (IS_ERR_OR_NULL(charger))
+			return -ENODATA;
+		ret = power_supply_get_property(charger, prop, val);
+		power_supply_put(charger);
+		return ret;
+	default:
+		return -EINVAL;
+	}
+}
+
+static enum power_supply_property mt6359p_gauge_properties[] = {
+	POWER_SUPPLY_PROP_PRESENT,
+	POWER_SUPPLY_PROP_STATUS,
+	POWER_SUPPLY_PROP_TECHNOLOGY,
+	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_TEMP,
+	POWER_SUPPLY_PROP_CAPACITY,
+};
+
+static const struct power_supply_desc mt6359p_gauge_desc = {
+	.name = "battery",
+	.type = POWER_SUPPLY_TYPE_BATTERY,
+	.properties = mt6359p_gauge_properties,
+	.num_properties = ARRAY_SIZE(mt6359p_gauge_properties),
+	.get_property = mt6359p_gauge_get_property,
+};
+
+static int mt6359p_gauge_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct mt6397_chip *pmic = dev_get_drvdata(dev->parent);
+	struct power_supply_config config = {};
+	struct mt6359p_gauge *gauge;
+	struct power_supply *psy;
+	int ret;
+
+	if (!dev->of_node || !pmic)
+		return -ENODEV;
+
+	gauge = devm_kzalloc(dev, sizeof(*gauge), GFP_KERNEL);
+	if (!gauge)
+		return -ENOMEM;
+	gauge->dev = dev;
+	gauge->regmap = pmic->regmap;
+	mutex_init(&gauge->latch_lock);
+
+	ret = device_property_read_u32(dev, "shunt-resistor-micro-ohms",
+				       &gauge->shunt_uohm);
+	if (ret || !gauge->shunt_uohm || gauge->shunt_uohm > 100000)
+		return dev_err_probe(dev, ret ?: -EINVAL, "Invalid gauge shunt value\n");
+
+	gauge->voltage = devm_iio_channel_get(dev, "battery-voltage");
+	if (IS_ERR(gauge->voltage))
+		return dev_err_probe(dev, PTR_ERR(gauge->voltage), "Missing voltage channel\n");
+	if (of_property_match_string(dev->of_node, "io-channel-names", "battery-temperature") >= 0) {
+		gauge->temp = devm_iio_channel_get(dev, "battery-temperature");
+		if (IS_ERR(gauge->temp))
+			return dev_err_probe(dev, PTR_ERR(gauge->temp), "Missing temperature channel\n");
+	}
+
+	config.drv_data = gauge;
+	config.fwnode = dev_fwnode(dev);
+	psy = devm_power_supply_register(dev, &mt6359p_gauge_desc, &config);
+	return PTR_ERR_OR_ZERO(psy);
+}
+
+static const struct of_device_id mt6359p_gauge_of_match[] = {
+	{ .compatible = "mediatek,mt6359p-gauge" },
+	{}
+};
+MODULE_DEVICE_TABLE(of, mt6359p_gauge_of_match);
+
+static struct platform_driver mt6359p_gauge_driver = {
+	.probe = mt6359p_gauge_probe,
+	.driver = {
+		.name = "mt6359p-gauge",
+		.of_match_table = mt6359p_gauge_of_match,
+	},
+};
+module_platform_driver(mt6359p_gauge_driver);
+
+MODULE_DESCRIPTION("MediaTek MT6359P fuel gauge");
+MODULE_LICENSE("GPL");
