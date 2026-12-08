@@ -6,6 +6,7 @@
  */
 
 #include "pinctrl-mtk-mt6877.h"
+#include "mtk-eint.h"
 #include "pinctrl-paris.h"
 
 /* MT6877 have multiple bases to program pin configuration listed as the below:
@@ -687,6 +688,15 @@ static const char * const mt6877_register_bases[] = {
 	"iocfg_br", "iocfg_lm", "iocfg_rt", "iocfg_tl",
 };
 
+/* The MT6877 AP EINT has one bank with 128 identity-mapped lines. */
+static const struct mtk_eint_hw mt6877_eint_hw = {
+	.port_mask = 3,
+	.ports = 4,
+	.ap_num = 128,
+	.db_cnt = 32,
+	.db_time = debounce_time_mt6878,
+};
+
 static const struct mtk_pin_soc mt6877_data = {
 	.reg_cal = mt6877_reg_cals,
 	.pins = mtk_pins_mt6877,
@@ -695,6 +705,7 @@ static const struct mtk_pin_soc mt6877_data = {
 	.nfuncs = 8,
 	.gpio_m = 0,
 	.ies_present = true,
+	.eint_hw = &mt6877_eint_hw,
 	.race_free_access = true,
 	.base_names = mt6877_register_bases,
 	.nbase_names = ARRAY_SIZE(mt6877_register_bases),
