@@ -4,11 +4,13 @@
  * Author: Zhiyong Tao <zhiyong.tao@mediatek.com>
  */
 
+#include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/nvmem-consumer.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
 #include <linux/iopoll.h>
@@ -18,6 +20,8 @@
 /* Register definitions */
 #define MT6577_AUXADC_CON0                    0x00
 #define MT6577_AUXADC_CON1                    0x04
+#define MT6577_AUXADC_CON1_SET                0x08
+#define MT6577_AUXADC_CON1_CLR                0x0c
 #define MT6577_AUXADC_CON2                    0x10
 #define MT6577_AUXADC_STA                     BIT(0)
 
@@ -36,6 +40,7 @@
 struct mtk_auxadc_compatible {
 	bool sample_data_cali;
 	bool check_global_idle;
+	bool has_trigger_setclr;
 };
 
 struct mt6577_auxadc_device {
@@ -43,6 +48,8 @@ struct mt6577_auxadc_device {
 	struct clk *adc_clk;
 	struct mutex lock;
 	const struct mtk_auxadc_compatible *dev_comp;
+	int gain_error;
+	int offset_error;
 };
 
 static const struct mtk_auxadc_compatible mt8186_compat = {
@@ -58,6 +65,11 @@ static const struct mtk_auxadc_compatible mt8173_compat = {
 static const struct mtk_auxadc_compatible mt6765_compat = {
 	.sample_data_cali = true,
 	.check_global_idle = false,
+};
+
+static const struct mtk_auxadc_compatible mt6768_compat = {
+	.sample_data_cali = true,
+	.has_trigger_setclr = true,
 };
 
 #define MT6577_AUXADC_CHANNEL(idx) {				    \
@@ -90,9 +102,10 @@ static const struct iio_chan_spec mt6577_auxadc_iio_channels[] = {
 #define VOLTAGE_FULL_RANGE  1500	/* VA voltage */
 #define AUXADC_PRECISE      4096	/* 12 bits */
 
-static int mt_auxadc_get_cali_data(int rawdata, bool enable_cali)
+static int mt_auxadc_get_cali_data(struct mt6577_auxadc_device *adc_dev, int raw)
 {
-	return rawdata;
+	return (AUXADC_PRECISE * (raw - adc_dev->offset_error)) /
+	       (AUXADC_PRECISE + adc_dev->gain_error);
 }
 
 static inline void mt6577_auxadc_mod_reg(void __iomem *reg,
@@ -119,8 +132,11 @@ static int mt6577_auxadc_read(struct iio_dev *indio_dev,
 
 	mutex_lock(&adc_dev->lock);
 
-	mt6577_auxadc_mod_reg(adc_dev->reg_base + MT6577_AUXADC_CON1,
-			      0, 1 << chan->channel);
+	if (adc_dev->dev_comp->has_trigger_setclr)
+		writel(BIT(chan->channel), adc_dev->reg_base + MT6577_AUXADC_CON1_CLR);
+	else
+		mt6577_auxadc_mod_reg(adc_dev->reg_base + MT6577_AUXADC_CON1,
+				      0, BIT(chan->channel));
 
 	/* read channel and make sure old ready bit == 0 */
 	ret = readl_poll_timeout(reg_channel, val,
@@ -135,8 +151,11 @@ static int mt6577_auxadc_read(struct iio_dev *indio_dev,
 	}
 
 	/* set bit to trigger sample */
-	mt6577_auxadc_mod_reg(adc_dev->reg_base + MT6577_AUXADC_CON1,
-			      1 << chan->channel, 0);
+	if (adc_dev->dev_comp->has_trigger_setclr)
+		writel(BIT(chan->channel), adc_dev->reg_base + MT6577_AUXADC_CON1_SET);
+	else
+		mt6577_auxadc_mod_reg(adc_dev->reg_base + MT6577_AUXADC_CON1,
+				      BIT(chan->channel), 0);
 
 	/* we must delay here for hardware sample channel data */
 	udelay(MT6577_AUXADC_SAMPLE_READY_US);
@@ -198,7 +217,7 @@ static int mt6577_auxadc_read_raw(struct iio_dev *indio_dev,
 			return *val;
 		}
 		if (adc_dev->dev_comp->sample_data_cali)
-			*val = mt_auxadc_get_cali_data(*val, true);
+			*val = mt_auxadc_get_cali_data(adc_dev, *val);
 
 		/* Convert adc raw data to voltage: 0 - 1500 mV */
 		*val = *val * VOLTAGE_FULL_RANGE / AUXADC_PRECISE;
@@ -253,6 +272,26 @@ static void mt6577_power_off(void *data)
 			      0, MT6577_AUXADC_PDN_EN);
 }
 
+static int mt6768_auxadc_read_calibration(struct device *dev,
+				       struct mt6577_auxadc_device *adc_dev)
+{
+	u32 word;
+	int ret;
+
+	if (!device_property_present(dev, "nvmem-cells"))
+		return 0;
+	ret = nvmem_cell_read_u32(dev, "calibration", &word);
+	if (ret)
+		return dev_err_probe(dev, ret, "Cannot read AUXADC calibration\n");
+
+	if (word & BIT(20)) {
+		adc_dev->gain_error = (int)FIELD_GET(GENMASK(19, 10), word) - 512;
+		adc_dev->offset_error = (int)FIELD_GET(GENMASK(9, 0), word) - 512;
+	}
+
+	return 0;
+}
+
 static int mt6577_auxadc_probe(struct platform_device *pdev)
 {
 	struct mt6577_auxadc_device *adc_dev;
@@ -286,6 +325,11 @@ static int mt6577_auxadc_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, -EINVAL, "null clock rate\n");
 
 	adc_dev->dev_comp = device_get_match_data(&pdev->dev);
+	if (adc_dev->dev_comp == &mt6768_compat) {
+		ret = mt6768_auxadc_read_calibration(&pdev->dev, adc_dev);
+		if (ret)
+			return ret;
+	}
 
 	mutex_init(&adc_dev->lock);
 
@@ -316,6 +360,7 @@ static const struct of_device_id mt6577_auxadc_of_match[] = {
 	{ .compatible = "mediatek,mt8173-auxadc", .data = &mt8173_compat },
 	{ .compatible = "mediatek,mt8186-auxadc", .data = &mt8186_compat },
 	{ .compatible = "mediatek,mt6765-auxadc", .data = &mt6765_compat },
+	{ .compatible = "mediatek,mt6768-auxadc", .data = &mt6768_compat },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, mt6577_auxadc_of_match);
