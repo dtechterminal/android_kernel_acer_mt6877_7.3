@@ -26,6 +26,9 @@ properties:
     items:
       - const: PD_IRQB
 
+  vbus-supply:
+    description: Regulator for sourcing VBUS in the Type-C source power role.
+
   connector:
     type: object
     $ref: ../connector/usb-connector.yaml#
