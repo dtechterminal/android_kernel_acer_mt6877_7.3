@@ -3,6 +3,7 @@
  * Copyright (c) 2021 MediaTek Inc.
  */
 
+#include <linux/bitfield.h>
 #include <linux/devm-helpers.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
@@ -15,6 +16,10 @@
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
+
+#if IS_ENABLED(CONFIG_MT6360_CHARGE_WINDOW_KUNIT_TEST)
+#include <kunit/test.h>
+#endif
 
 #define MT6360_PMU_CHG_CTRL1	0x311
 #define MT6360_PMU_CHG_CTRL2	0x312
@@ -30,6 +35,9 @@
 #define MT6360_PMU_USB_STATUS1	0x327
 #define MT6360_PMU_CHG_STAT	0x34A
 #define MT6360_PMU_CHG_CTRL19	0x361
+#define MT6360_PMU_CHG_STAT1	0x3E0
+#define MT6360_PMU_CHG_STAT2	0x3E1
+#define MT6360_PMU_CHG_STAT4	0x3E3
 #define MT6360_PMU_FOD_STAT	0x3E7
 
 /* MT6360_PMU_CHG_CTRL1 */
@@ -38,6 +46,7 @@
 #define MT6360_OPA_MODE_SHFT	(0)
 #define MT6360_OPA_MODE_MASK	BIT(MT6360_OPA_MODE_SHFT)
 /* MT6360_PMU_CHG_CTRL2 */
+#define MT6360_CHG_EN_MASK	BIT(0)
 #define MT6360_IINLMTSEL_SHFT	(2)
 #define MT6360_IINLMTSEL_MASK	GENMASK(3, 2)
 /* MT6360_PMU_CHG_CTRL3 */
@@ -71,10 +80,14 @@
 /* MT6360_PMU_CHG_STAT */
 #define MT6360_CHG_STAT_SHFT	(6)
 #define MT6360_CHG_STAT_MASK	GENMASK(7, 6)
+#define MT6360_CHG_STAT_FAULT	3
 #define MT6360_VBAT_LVL_MASK	BIT(5)
 /* MT6360_PMU_CHG_CTRL19 */
 #define MT6360_VINOVP_SHFT	(5)
 #define MT6360_VINOVP_MASK	GENMASK(6, 5)
+#define MT6360_CHG_TREG		BIT(4)	/* CHG_STAT1 */
+#define MT6360_CHG_VINOVP	BIT(3)	/* CHG_STAT2 */
+#define MT6360_CHG_TIMER_EXPIRED BIT(3)	/* CHG_STAT4 */
 /* MT6360_PMU_FOD_STAT */
 #define MT6360_CHRDET_EXT_MASK	BIT(4)
 
@@ -122,6 +135,14 @@ static const struct linear_range mt6360_chg_range[MT6360_RANGE_MAX] = {
 	LINEAR_RANGE_IDX(MT6360_RANGE_IEOC, 100000, 0, 0x0F, 50000),
 };
 
+struct mt6360_charge_window {
+	int start;
+	int stop;
+	bool held;
+	bool thermal_stop;
+	bool safety_stop;
+};
+
 struct mt6360_chg_info {
 	struct device *dev;
 	struct regmap *regmap;
@@ -134,6 +155,12 @@ struct mt6360_chg_info {
 	bool bc12_en;
 	int psy_usb_type;
 	struct work_struct chrdet_work;
+	struct power_supply *battery;
+	struct delayed_work window_work;
+	struct mutex window_lock;
+	struct mt6360_charge_window window;
+	bool policy_blocked;
+	bool restore_chg_en;
 };
 
 enum mt6360_iinlmtsel {
@@ -192,6 +219,11 @@ static int mt6360_charger_get_status(struct mt6360_chg_info *mci,
 		return ret;
 	if (!pwr_rdy) {
 		status = POWER_SUPPLY_STATUS_DISCHARGING;
+		goto out;
+	}
+
+	if (READ_ONCE(mci->policy_blocked)) {
+		status = POWER_SUPPLY_STATUS_NOT_CHARGING;
 		goto out;
 	}
 
@@ -689,6 +721,9 @@ static void mt6360_chrdet_work(struct work_struct *work)
 				     work, struct mt6360_chg_info, chrdet_work);
 
 	mt6360_handle_chrdet_ext_evt(mci);
+
+	if (mci->battery)
+		mod_delayed_work(system_wq, &mci->window_work, 0);
 }
 
 static irqreturn_t mt6360_pmu_chrdet_ext_evt_handler(int irq, void *data)
@@ -775,6 +810,257 @@ static int mt6360_chg_init_setting(struct mt6360_chg_info *mci)
 	return 0;
 }
 
+/* A stop threshold of 100 disables the state-of-charge window. */
+static bool mt6360_charge_window_block(struct mt6360_charge_window *window,
+				      int soc, int temp, bool safe)
+{
+	if (temp < 0 || temp >= 450)
+		window->thermal_stop = true;
+	else if (temp >= 30 && temp <= 420)
+		window->thermal_stop = false;
+
+	if (window->stop == 100)
+		window->held = false;
+	else if (soc >= 0 && soc <= 100) {
+		if (soc >= window->stop)
+			window->held = true;
+		else if (soc <= window->start)
+			window->held = false;
+	}
+
+	return !safe || window->thermal_stop || window->safety_stop ||
+	       window->held || (window->stop < 100 && (soc < 0 || soc > 100));
+}
+
+static bool mt6360_charge_hw_safe(struct mt6360_chg_info *mci)
+{
+	unsigned int status, temperature, input, timer;
+	unsigned int ctrl;
+
+	if (regmap_read(mci->regmap, MT6360_PMU_CHG_STAT, &status) ||
+	    regmap_read(mci->regmap, MT6360_PMU_CHG_STAT1, &temperature) ||
+	    regmap_read(mci->regmap, MT6360_PMU_CHG_STAT2, &input) ||
+	    regmap_read(mci->regmap, MT6360_PMU_CHG_STAT4, &timer) ||
+	    regmap_read(mci->regmap, MT6360_PMU_CHG_CTRL1, &ctrl))
+		return false;
+
+	if ((timer & MT6360_CHG_TIMER_EXPIRED) ||
+	    FIELD_GET(MT6360_CHG_STAT_MASK, status) == MT6360_CHG_STAT_FAULT)
+		mci->window.safety_stop = true;
+
+	return !(temperature & MT6360_CHG_TREG) &&
+	       !(input & MT6360_CHG_VINOVP) &&
+	       !(ctrl & (MT6360_FSLP_MASK | MT6360_OPA_MODE_MASK | BIT(2)));
+}
+
+/* Track ownership of CHG_EN so a policy release cannot enable an idle charger. */
+static int mt6360_apply_charge_window(struct mt6360_chg_info *mci,
+				      bool block)
+{
+	unsigned int ctrl;
+	int ret;
+
+	if (!block && !mci->restore_chg_en)
+		return 0;
+
+	ret = regmap_read(mci->regmap, MT6360_PMU_CHG_CTRL2, &ctrl);
+	if (ret)
+		return ret;
+
+	if (block) {
+		if (!(ctrl & MT6360_CHG_EN_MASK))
+			return 0;
+		ret = regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL2,
+					 MT6360_CHG_EN_MASK, 0);
+		if (!ret)
+			mci->restore_chg_en = true;
+	} else {
+		ret = regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL2,
+					 MT6360_CHG_EN_MASK, MT6360_CHG_EN_MASK);
+		if (!ret)
+			mci->restore_chg_en = false;
+	}
+	return ret;
+}
+
+static void mt6360_charge_window_work(struct work_struct *work)
+{
+	struct mt6360_chg_info *mci = container_of(to_delayed_work(work),
+						  struct mt6360_chg_info,
+						  window_work);
+	union power_supply_propval value;
+	bool online, safe, block, changed;
+	int soc = -ENODATA;
+	int temp = 0;
+	int ret;
+
+	mutex_lock(&mci->window_lock);
+	ret = mt6360_get_chrdet_ext_stat(mci, &online);
+	if (ret)
+		goto out;
+	if (!online) {
+		mci->window.safety_stop = false;
+		/* Keep ownership and CHG_EN low until conditions are read on attach. */
+		goto out;
+	}
+
+	if (!power_supply_get_property(mci->battery, POWER_SUPPLY_PROP_CAPACITY,
+				       &value))
+		soc = value.intval;
+	safe = !power_supply_get_property(mci->battery, POWER_SUPPLY_PROP_TEMP,
+					  &value);
+	if (safe)
+		temp = value.intval;
+	block = mt6360_charge_window_block(&mci->window, soc, temp,
+					  mt6360_charge_hw_safe(mci) && safe);
+	ret = mt6360_apply_charge_window(mci, block);
+	if (ret)
+		goto out;
+
+	changed = mci->policy_blocked != block;
+	WRITE_ONCE(mci->policy_blocked, block);
+	mutex_unlock(&mci->window_lock);
+	if (changed)
+		power_supply_changed(mci->psy);
+	goto requeue;
+out:
+	mutex_unlock(&mci->window_lock);
+	if (ret)
+		dev_warn_ratelimited(mci->dev, "Charge policy access failed: %d\n", ret);
+requeue:
+	schedule_delayed_work(&mci->window_work, 10 * HZ);
+}
+
+static bool mt6360_valid_thresholds(int start, int stop)
+{
+	return start >= 0 && start < stop && stop >= 50 && stop <= 100;
+}
+
+static ssize_t mt6360_charge_level_show(struct device *dev,
+				       struct device_attribute *attr, char *buf)
+{
+	struct mt6360_chg_info *mci = power_supply_get_drvdata(to_power_supply(dev));
+	int value;
+
+	mutex_lock(&mci->window_lock);
+	value = !strcmp(attr->attr.name, "charge_stop_level") ?
+		mci->window.stop : mci->window.start;
+	mutex_unlock(&mci->window_lock);
+	return sysfs_emit(buf, "%d\n", value);
+}
+
+static ssize_t mt6360_charge_level_store(struct device *dev,
+					struct device_attribute *attr,
+					const char *buf, size_t count)
+{
+	struct mt6360_chg_info *mci = power_supply_get_drvdata(to_power_supply(dev));
+	bool set_stop = !strcmp(attr->attr.name, "charge_stop_level");
+	int value, stop, start;
+	int ret;
+
+	ret = kstrtoint(buf, 10, &value);
+	if (ret)
+		return ret;
+
+	mutex_lock(&mci->window_lock);
+	stop = set_stop ? value : mci->window.stop;
+	start = set_stop ? mci->window.start : value;
+	if (!mt6360_valid_thresholds(start, stop)) {
+		mutex_unlock(&mci->window_lock);
+		return -EINVAL;
+	}
+	mci->window.start = start;
+	mci->window.stop = stop;
+	mutex_unlock(&mci->window_lock);
+
+	mod_delayed_work(system_wq, &mci->window_work, 0);
+	return count;
+}
+
+static DEVICE_ATTR(charge_start_level, 0644, mt6360_charge_level_show,
+		   mt6360_charge_level_store);
+static DEVICE_ATTR(charge_stop_level, 0644, mt6360_charge_level_show,
+		   mt6360_charge_level_store);
+
+static struct attribute *mt6360_charge_window_attrs[] = {
+	&dev_attr_charge_start_level.attr,
+	&dev_attr_charge_stop_level.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(mt6360_charge_window);
+
+static void mt6360_remove_window_groups(void *data)
+{
+	struct mt6360_chg_info *mci = data;
+
+	device_remove_groups(&mci->psy->dev, mt6360_charge_window_groups);
+}
+
+#if IS_ENABLED(CONFIG_MT6360_CHARGE_WINDOW_KUNIT_TEST)
+static void mt6360_charge_window_hysteresis(struct kunit *test)
+{
+	struct mt6360_charge_window window = { .start = 75, .stop = 80 };
+
+	KUNIT_EXPECT_FALSE(test, mt6360_charge_window_block(&window, 79, 300, true));
+	KUNIT_EXPECT_TRUE(test, mt6360_charge_window_block(&window, 80, 300, true));
+	KUNIT_EXPECT_TRUE(test, mt6360_charge_window_block(&window, 76, 300, true));
+	KUNIT_EXPECT_FALSE(test, mt6360_charge_window_block(&window, 75, 300, true));
+	KUNIT_EXPECT_FALSE(test, mt6360_charge_window_block(&window, 76, 300, true));
+}
+
+static void mt6360_charge_window_safety(struct kunit *test)
+{
+	struct mt6360_charge_window window = { .start = 75, .stop = 80 };
+
+	KUNIT_EXPECT_TRUE(test, mt6360_charge_window_block(&window, 50, 450, true));
+	KUNIT_EXPECT_TRUE(test, mt6360_charge_window_block(&window, 50, 421, true));
+	KUNIT_EXPECT_FALSE(test, mt6360_charge_window_block(&window, 50, 420, true));
+	KUNIT_EXPECT_TRUE(test, mt6360_charge_window_block(&window, 50, -1, true));
+	KUNIT_EXPECT_TRUE(test, mt6360_charge_window_block(&window, 50, 29, true));
+	KUNIT_EXPECT_FALSE(test, mt6360_charge_window_block(&window, 50, 30, true));
+	KUNIT_EXPECT_TRUE(test, mt6360_charge_window_block(&window, 50, 300, false));
+	window.safety_stop = true;
+	KUNIT_EXPECT_TRUE(test, mt6360_charge_window_block(&window, 50, 300, true));
+}
+
+static void mt6360_charge_window_disable(struct kunit *test)
+{
+	struct mt6360_charge_window window = { .start = 75, .stop = 80 };
+
+	KUNIT_EXPECT_TRUE(test, mt6360_charge_window_block(&window, -ENODATA, 300, true));
+	KUNIT_EXPECT_TRUE(test, mt6360_charge_window_block(&window, 80, 300, true));
+	window.stop = 100;
+	KUNIT_EXPECT_FALSE(test, mt6360_charge_window_block(&window, 80, 300, true));
+	KUNIT_EXPECT_FALSE(test, window.held);
+	KUNIT_EXPECT_TRUE(test, mt6360_charge_window_block(&window, 80, 300, false));
+}
+
+static void mt6360_charge_window_validate(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, mt6360_valid_thresholds(75, 80));
+	KUNIT_EXPECT_TRUE(test, mt6360_valid_thresholds(0, 100));
+	KUNIT_EXPECT_FALSE(test, mt6360_valid_thresholds(-1, 80));
+	KUNIT_EXPECT_FALSE(test, mt6360_valid_thresholds(80, 80));
+	KUNIT_EXPECT_FALSE(test, mt6360_valid_thresholds(0, 49));
+	KUNIT_EXPECT_FALSE(test, mt6360_valid_thresholds(75, 101));
+}
+
+static struct kunit_case mt6360_charge_window_cases[] = {
+	KUNIT_CASE(mt6360_charge_window_hysteresis),
+	KUNIT_CASE(mt6360_charge_window_safety),
+	KUNIT_CASE(mt6360_charge_window_disable),
+	KUNIT_CASE(mt6360_charge_window_validate),
+	{}
+};
+
+static struct kunit_suite mt6360_charge_window_test_suite = {
+	.name = "mt6360-charge-window",
+	.test_cases = mt6360_charge_window_cases,
+};
+
+kunit_test_suite(mt6360_charge_window_test_suite);
+#endif
+
 static int mt6360_charger_probe(struct platform_device *pdev)
 {
 	struct mt6360_chg_info *mci;
@@ -788,6 +1074,9 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 
 	mci->dev = &pdev->dev;
 	mci->vinovp = 6500000;
+	mci->window.start = 75;
+	mci->window.stop = 80;
+	mutex_init(&mci->window_lock);
 	mutex_init(&mci->chgdet_lock);
 	platform_set_drvdata(pdev, mci);
 	ret = devm_work_autocancel(&pdev->dev, &mci->chrdet_work, mt6360_chrdet_work);
@@ -801,6 +1090,15 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 	mci->regmap = dev_get_regmap(pdev->dev.parent, NULL);
 	if (!mci->regmap)
 		return dev_err_probe(&pdev->dev, -ENODEV, "Failed to get parent regmap\n");
+
+	if (device_property_present(&pdev->dev, "richtek,battery-supply")) {
+		mci->battery = devm_power_supply_get_by_reference(&pdev->dev,
+								"richtek,battery-supply");
+		if (IS_ERR_OR_NULL(mci->battery))
+			return dev_err_probe(&pdev->dev,
+					     mci->battery ? PTR_ERR(mci->battery) : -EPROBE_DEFER,
+					     "Failed to get the battery supply\n");
+	}
 
 	ret = mt6360_chg_init_setting(mci);
 	if (ret)
@@ -817,6 +1115,13 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 				     "Failed to register power supply dev\n");
 
 
+	if (mci->battery) {
+		ret = devm_delayed_work_autocancel(&pdev->dev, &mci->window_work,
+						  mt6360_charge_window_work);
+		if (ret)
+			return ret;
+	}
+
 	ret = mt6360_chg_irq_register(pdev);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "Failed to register irqs\n");
@@ -828,6 +1133,16 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 	if (IS_ERR(mci->otg_rdev))
 		return PTR_ERR(mci->otg_rdev);
 
+	if (mci->battery) {
+		ret = device_add_groups(&mci->psy->dev, mt6360_charge_window_groups);
+		if (ret)
+			return ret;
+		ret = devm_add_action_or_reset(&pdev->dev,
+					       mt6360_remove_window_groups, mci);
+		if (ret)
+			return ret;
+		mod_delayed_work(system_wq, &mci->window_work, 0);
+	}
 	schedule_work(&mci->chrdet_work);
 
 	return 0;
