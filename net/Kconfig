@@ -473,7 +473,8 @@ config NET_IEEE8021Q_HELPERS
 	bool
 
 config NET_SELFTESTS
-	def_tristate PHYLIB
+	tristate "Enable network driver self-tests"
+	default PHYLIB
 	depends on PHYLIB && INET
 
 config NET_SOCK_MSG
