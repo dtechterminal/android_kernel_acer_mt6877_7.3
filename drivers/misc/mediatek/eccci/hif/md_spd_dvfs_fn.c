@@ -24,9 +24,6 @@
 #include <linux/pm_qos.h>
 #include <linux/cpufreq.h>
 #include <linux/interconnect.h>
-#if IS_ENABLED(CONFIG_MTK_DVFSRC)
-#include <mt-plat/dvfsrc-exp.h>
-#endif
 #include <linux/of.h>
 
 static unsigned int s_cluster_num;
@@ -121,54 +118,48 @@ static struct icc_path *net_icc_path;
 void mtk_ccci_qos_dram_update(int lvl)
 {
 	static int curr_lvl = -1;
-	unsigned int peak_bw;
+	struct device_node *opp __free(device_node) = NULL;
+	u32 peak_bw = 0;
+	int ret;
 
-	if (!net_icc_path || !np_node)
+	if (!net_icc_path || !np_node || curr_lvl == lvl)
 		return;
-	if (curr_lvl != lvl) {
-		curr_lvl = lvl;
-		switch (lvl) {
-		case 0:
-#if IS_ENABLED(CONFIG_MTK_DVFSRC)
-			peak_bw = dvfsrc_get_required_opp_peak_bw(np_node, 1); /* <<< Note here */
-#else
-			peak_bw = 0;
-#endif
-			icc_set_bw(net_icc_path, 0, peak_bw);
-			pr_info("ccci: spd: dram:0\n");
-			break;
-		case 1:
-#if IS_ENABLED(CONFIG_MTK_DVFSRC)
-			peak_bw = dvfsrc_get_required_opp_peak_bw(np_node, 0); /* <<< Note here */
-#else
-			peak_bw = 0;
-#endif
-			icc_set_bw(net_icc_path, 0, peak_bw);
-			pr_info("ccci: spd: dram: 1\n");
-			break;
-		case -1:
-			icc_set_bw(net_icc_path, 0, 0);
-			pr_info("ccci: spd: dram:-1\n");
-			break;
-		default:
-			break;
-		}
+
+	switch (lvl) {
+	case 0:
+	case 1:
+		/* The higher modem level selects the first required OPP. */
+		opp = of_parse_phandle(np_node, "required-opps", 1 - lvl);
+		if (opp)
+			of_property_read_u32(opp, "opp-peak-kBps", &peak_bw);
+		break;
+	case -1:
+		break;
+	default:
+		return;
 	}
+
+	ret = icc_set_bw(net_icc_path, 0, peak_bw);
+	if (ret)
+		return;
+
+	curr_lvl = lvl;
+	pr_info("ccci: spd: dram:%d\n", lvl);
 }
 
 static void qos_dram_init(struct device *dev)
 {
-	/* query interconnect parameters */
-	if (!dev)
+	struct icc_path *path;
+
+	if (!dev || !dev->of_node)
 		return;
-	net_icc_path = of_icc_get(dev, "icc-mdspd-bw");
-	if (!net_icc_path)
-		pr_info("ccci: spd: Get icc-mdspd-bw path fail\n");
+
+	path = of_icc_get(dev, "icc-mdspd-bw");
+	if (IS_ERR_OR_NULL(path))
+		return;
+
+	net_icc_path = path;
 	np_node = dev->of_node;
-	if (!np_node) {
-		pr_info("ccci: spd: No md driver in dtsi\n");
-		return;
-	}
 }
 
 void mtk_ccci_md_spd_qos_init(void *dev)
