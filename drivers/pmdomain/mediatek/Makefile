@@ -10,3 +10,5 @@ ifeq ($(CONFIG_THUMB2_KERNEL)$(CONFIG_CC_IS_CLANG),yy)
 # hooks are inserted via the -pg switch.
 CFLAGS_REMOVE_airoha-cpu-pmdomain.o += $(CC_FLAGS_FTRACE)
 endif
+
+obj-$(CONFIG_MTK_ECCCI_DRIVER) += mt6877-md1.o
