@@ -11,6 +11,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/regulator/consumer.h>
 #include <linux/usb/tcpci.h>
 #include <linux/usb/tcpm.h>
 
@@ -41,6 +42,8 @@ struct mt6360_tcpc_info {
 	struct tcpci *tcpci;
 	struct device *dev;
 	int irq;
+	struct regulator *vbus;
+	bool sourcing;
 };
 
 static inline int mt6360_tcpc_write16(struct regmap *regmap,
@@ -129,11 +132,41 @@ static int mt6360_tcpc_init(struct tcpci *tcpci, struct tcpci_data *tdata)
 	return regmap_write(regmap, MT6360_REG_MODECTRL2, 0x7A);
 }
 
+static int mt6360_tcpc_set_vbus(struct tcpci *tcpci, struct tcpci_data *data,
+				 bool source, bool sink)
+{
+	struct mt6360_tcpc_info *mti =
+		container_of(data, struct mt6360_tcpc_info, tdata);
+	int ret;
+
+	if (source == mti->sourcing)
+		return 0;
+
+	if (source)
+		ret = regulator_enable(mti->vbus);
+	else
+		ret = regulator_disable(mti->vbus);
+	if (!ret)
+		mti->sourcing = source;
+
+	return ret;
+}
+
 static irqreturn_t mt6360_irq(int irq, void *dev_id)
 {
 	struct mt6360_tcpc_info *mti = dev_id;
 
 	return tcpci_irq(mti->tcpci);
+}
+
+static void mt6360_tcpc_stop(struct mt6360_tcpc_info *mti)
+{
+	disable_irq(mti->irq);
+	if (tcpci_set_alerts(mti->tcpci, false))
+		dev_warn(mti->dev, "Failed to mask TCPC alerts\n");
+	tcpci_unregister_port(mti->tcpci);
+	if (mti->sourcing)
+		mt6360_tcpc_set_vbus(NULL, &mti->tdata, false, false);
 }
 
 static int mt6360_tcpc_probe(struct platform_device *pdev)
@@ -146,6 +179,12 @@ static int mt6360_tcpc_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	mti->dev = &pdev->dev;
+	mti->vbus = devm_regulator_get_optional(mti->dev, "vbus");
+	if (!IS_ERR(mti->vbus))
+		mti->tdata.set_vbus = mt6360_tcpc_set_vbus;
+	else if (PTR_ERR(mti->vbus) != -ENODEV)
+		return dev_err_probe(mti->dev, PTR_ERR(mti->vbus),
+				     "Failed to get the VBUS regulator\n");
 
 	mti->tdata.regmap = dev_get_regmap(pdev->dev.parent, NULL);
 	if (!mti->tdata.regmap) {
@@ -172,6 +211,12 @@ static int mt6360_tcpc_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+	ret = tcpci_set_alerts(mti->tcpci, true);
+	if (ret) {
+		mt6360_tcpc_stop(mti);
+		return dev_err_probe(mti->dev, ret, "Failed to enable TCPC alerts\n");
+	}
+
 	device_init_wakeup(&pdev->dev, true);
 	platform_set_drvdata(pdev, mti);
 
@@ -182,8 +227,7 @@ static void mt6360_tcpc_remove(struct platform_device *pdev)
 {
 	struct mt6360_tcpc_info *mti = platform_get_drvdata(pdev);
 
-	disable_irq(mti->irq);
-	tcpci_unregister_port(mti->tcpci);
+	mt6360_tcpc_stop(mti);
 }
 
 static int __maybe_unused mt6360_tcpc_suspend(struct device *dev)

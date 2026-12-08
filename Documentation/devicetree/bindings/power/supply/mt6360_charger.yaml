@@ -21,6 +21,11 @@ properties:
     description: Maximum CHGIN regulation voltage in uV.
     enum: [ 5500000, 6500000, 11000000, 14500000 ]
 
+  richtek,battery-supply:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Battery power supply providing capacity and temperature
+      for the optional charging window.
+
   usb-otg-vbus-regulator:
     type: object
     description: OTG boost regulator.
