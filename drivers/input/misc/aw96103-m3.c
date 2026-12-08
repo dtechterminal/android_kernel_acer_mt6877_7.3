@@ -5,7 +5,6 @@
  */
 
 #include <linux/unaligned.h>
-#include <linux/aw9610x.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
@@ -447,7 +446,6 @@ static void aw96103_report_channels(struct aw96103 *chip, unsigned int status)
 
 		input_report_abs(chip->input[channel], ABS_DISTANCE, detected);
 		input_sync(chip->input[channel]);
-		sar_report(chip->sensor, channel, detected);
 	}
 }
 
