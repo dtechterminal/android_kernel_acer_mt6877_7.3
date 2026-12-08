@@ -317,6 +317,13 @@ config NVMEM_MICROCHIP_OTPC
 	  This driver enable the OTP controller available on Microchip SAMA7G5
 	  SoCs. It controls the access to the OTP memory connected to it.
 
+config NVMEM_MTK_DEVINFO
+	tristate "MediaTek Little Kernel devinfo"
+	depends on OF
+	help
+	  Expose fuse data passed to Linux by the MediaTek Little Kernel
+	  bootloader as a read-only nvmem provider.
+
 config NVMEM_MTK_EFUSE
 	tristate "Mediatek SoCs EFUSE support"
 	depends on ARCH_MEDIATEK || COMPILE_TEST
