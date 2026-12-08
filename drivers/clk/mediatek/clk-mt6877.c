@@ -2449,6 +2449,49 @@ unregister_factors:
 	return ret;
 }
 
+static const struct mtk_gate_regs imps_cg_regs = {
+	.set_ofs = 0xe08,
+	.clr_ofs = 0xe04,
+	.sta_ofs = 0xe00,
+};
+
+#define GATE_IMPS(_id, _name)						\
+	GATE_MTK(_id, _name, "fi2c_pseudo_ck", &imps_cg_regs, _id,	\
+		 &mtk_clk_gate_ops_setclr)
+
+static const struct mtk_gate imps_clks[] = {
+	GATE_IMPS(0, "imps_ap_clock_i2c5"),
+	GATE_IMPS(1, "imps_ap_clock_i2c7"),
+	GATE_IMPS(2, "imps_ap_clock_i2c8"),
+	GATE_IMPS(3, "imps_ap_clock_i2c9"),
+};
+
+static void clk_mt6877_unregister_imps(void *data)
+{
+	mtk_clk_unregister_gates(imps_clks, ARRAY_SIZE(imps_clks), data);
+}
+
+static int clk_mt6877_imps_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct clk_hw_onecell_data *clk_data;
+	int ret;
+
+	clk_data = mtk_devm_alloc_clk_data(dev, ARRAY_SIZE(imps_clks));
+	if (!clk_data)
+		return -ENOMEM;
+
+	ret = mtk_clk_register_gates(dev, dev->of_node, imps_clks,
+				     ARRAY_SIZE(imps_clks), clk_data);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(dev, clk_mt6877_unregister_imps, clk_data);
+	if (ret)
+		return ret;
+
+	return devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get, clk_data);
+}
+
 static const struct of_device_id of_match_clk_mt6877[] = {
 	{
 		.compatible = "mediatek,mt6877-apmixedsys",
@@ -2459,6 +2502,9 @@ static const struct of_device_id of_match_clk_mt6877[] = {
 	}, {
 		.compatible = "mediatek,mt6877-topckgen",
 		.data = clk_mt6877_top_probe,
+	}, {
+		.compatible = "mediatek,mt6877-imp_iic_wrap_s",
+		.data = clk_mt6877_imps_probe,
 	}, {
 		/* sentinel */
 	}
