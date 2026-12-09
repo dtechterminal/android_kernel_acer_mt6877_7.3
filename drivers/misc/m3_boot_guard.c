@@ -35,7 +35,7 @@ static int guard_show(struct seq_file *m, void *unused)
 {
 	mutex_lock(&guard_lock);
 	seq_printf(m, "%s timeout=62 reg=0x%08x\n",
-		   restarting ? "expired" : armed ? "armed" : "disarmed",
+		   restarting ? "expired" : armed ? "armed" : "acked",
 		   readl(rgu + RGU_NONRST2));
 	mutex_unlock(&guard_lock);
 	return 0;
@@ -50,7 +50,6 @@ static ssize_t guard_write(struct file *file, const char __user *buf,
 			   size_t count, loff_t *position)
 {
 	char command[sizeof("reboot\n")];
-	u32 mode;
 	bool reboot;
 	int ret;
 
@@ -74,15 +73,23 @@ static ssize_t guard_write(struct file *file, const char __user *buf,
 		ret = 0;
 		goto unlock;
 	}
-	ret = m3_boot_guard_rtc_fastboot(reboot);
-	if (ret)
-		goto unlock;
+
 	if (reboot) {
-		/* Keep a reset source if the orderly restart stalls. */
+		/*
+		 * Arm TOPRGU before any PMIC traffic and leave it armed on error.
+		 * bit 13 is still set, so a watchdog reset here returns to LK
+		 * fastboot instead of parking the AP.
+		 */
 		writel(RGU_LENGTH_31S, rgu + RGU_LENGTH);
 		writel(RGU_MODE_KEY | RGU_MODE_DUAL_IRQ | RGU_MODE_ENABLE,
 		       rgu + RGU_MODE);
 		writel(RGU_RELOAD_KEY, rgu + RGU_RELOAD);
+		ret = m3_boot_guard_rtc_fastboot(true);
+		if (ret) {
+			pr_err("RTC re-arm before restart failed: %d; the shim watchdog still returns to fastboot\n",
+			       ret);
+			goto unlock;
+		}
 		restarting = true;
 		armed = true;
 		mutex_unlock(&guard_lock);
@@ -93,19 +100,19 @@ static ssize_t guard_write(struct file *file, const char __user *buf,
 		goto unlock;
 	}
 
-	writel(readl(rgu + RGU_NONRST2) & ~0xfU, rgu + RGU_NONRST2);
-	mode = readl(rgu + RGU_MODE);
-	writel((mode & GENMASK(23, 1)) | RGU_MODE_KEY, rgu + RGU_MODE);
-	if (readl(rgu + RGU_MODE) & RGU_MODE_ENABLE) {
-		int rearm = m3_boot_guard_rtc_fastboot(true);
-
-		if (rearm)
-			pr_err("could not restore RTC request after watchdog stop failed: %d\n", rearm);
-		ret = -EIO;
+	/*
+	 * "ok" never clears bit 13 and never stops the watchdog. It does an
+	 * idempotent set with readback through the locked regmap, which proves
+	 * the RTC write path, then reloads TOPRGU for a fresh timeout. A reset
+	 * source is armed at every point from the shim's commit until LK
+	 * consumes the request.
+	 */
+	ret = m3_boot_guard_rtc_fastboot(true);
+	if (ret)
 		goto unlock;
-	}
+	writel(RGU_RELOAD_KEY, rgu + RGU_RELOAD);
 	armed = false;
-	pr_info("boot confirmed, RTC request cleared and shim watchdog stopped\n");
+	pr_info("boot confirmed, RTC request kept set and shim watchdog reloaded\n");
 unlock:
 	mutex_unlock(&guard_lock);
 	return ret ? ret : count;
