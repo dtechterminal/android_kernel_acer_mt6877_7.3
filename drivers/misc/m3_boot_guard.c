@@ -19,7 +19,6 @@
 #define RGU_NONRST2	0x24
 #define RGU_MODE_ENABLE	BIT(0)
 #define RGU_MODE_KEY	0x22000000U
-#define RGU_MODE_DUAL_IRQ (BIT(6) | BIT(3))
 #define RGU_LENGTH_31S	((31U << 11) | 8U)
 #define RGU_RELOAD_KEY	0x1971
 
@@ -30,6 +29,7 @@ static void __iomem *rgu;
 static DEFINE_MUTEX(guard_lock);
 static bool armed = true;
 static bool restarting;
+static bool reboot_armed;
 
 static int guard_show(struct seq_file *m, void *unused)
 {
@@ -76,14 +76,24 @@ static ssize_t guard_write(struct file *file, const char __user *buf,
 
 	if (reboot) {
 		/*
-		 * Arm TOPRGU before any PMIC traffic and leave it armed on error.
-		 * bit 13 is still set, so a watchdog reset here returns to LK
-		 * fastboot instead of parking the AP.
+		 * Arm TOPRGU once, on the first reboot request, then set the RTC
+		 * request. Later retries only set the RTC request and never touch
+		 * TOPRGU, so the watchdog armed here is never reloaded away: it fires
+		 * within one period even if init keeps retrying. bit 13 is still set,
+		 * so that reset returns to LK fastboot instead of parking the AP.
 		 */
-		writel(RGU_LENGTH_31S, rgu + RGU_LENGTH);
-		writel(RGU_MODE_KEY | RGU_MODE_DUAL_IRQ | RGU_MODE_ENABLE,
-		       rgu + RGU_MODE);
-		writel(RGU_RELOAD_KEY, rgu + RGU_RELOAD);
+		if (!reboot_armed) {
+			/*
+			 * Single stage (no IRQ/dual): the fallback must reset in one
+			 * LENGTH period, without depending on a first-stage IRQ going
+			 * unhandled to escalate. bit 13 is set, so that reset returns
+			 * to LK fastboot.
+			 */
+			writel(RGU_LENGTH_31S, rgu + RGU_LENGTH);
+			writel(RGU_MODE_KEY | RGU_MODE_ENABLE, rgu + RGU_MODE);
+			writel(RGU_RELOAD_KEY, rgu + RGU_RELOAD);
+			reboot_armed = true;
+		}
 		ret = m3_boot_guard_rtc_fastboot(true);
 		if (ret) {
 			pr_err("RTC re-arm before restart failed: %d; the shim watchdog still returns to fastboot\n",
