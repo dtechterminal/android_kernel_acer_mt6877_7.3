@@ -69,7 +69,6 @@ config SKB_EXTENSIONS
 config NET_DEVMEM
 	bool "Network device-memory DMA buffers"
 	default y
-	select GENERIC_ALLOCATOR
 	depends on DMA_SHARED_BUFFER
 	depends on PAGE_POOL
 
