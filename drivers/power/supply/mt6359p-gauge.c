@@ -226,6 +226,37 @@ static enum power_supply_property mt6359p_gauge_properties[] = {
 	POWER_SUPPLY_PROP_CAPACITY,
 };
 
+/*
+ * Report the healthd charging_policy for the charger's state-of-charge
+ * window: "4" (LONG_LIFE) while a stop level below 100 is set, else "1"
+ * (DEFAULT). Android then treats a plugged-in device held at the limit as
+ * charging, so idle maintenance can run (D69).
+ */
+static ssize_t charging_policy_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct mt6359p_gauge *gauge = power_supply_get_drvdata(to_power_supply(dev));
+	union power_supply_propval val = { .intval = 100 };
+	struct power_supply *charger;
+
+	charger = power_supply_get_by_reference(dev_fwnode(gauge->dev),
+						"mediatek,charger-supply");
+	if (!IS_ERR_OR_NULL(charger)) {
+		if (power_supply_get_property(charger,
+				POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD, &val))
+			val.intval = 100;
+		power_supply_put(charger);
+	}
+	return sysfs_emit(buf, "%d\n", val.intval < 100 ? 4 : 1);
+}
+static DEVICE_ATTR_RO(charging_policy);
+
+static struct attribute *mt6359p_gauge_attrs[] = {
+	&dev_attr_charging_policy.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(mt6359p_gauge);
+
 static const struct power_supply_desc mt6359p_gauge_desc = {
 	.name = "battery",
 	.type = POWER_SUPPLY_TYPE_BATTERY,
@@ -297,6 +328,7 @@ static int mt6359p_gauge_probe(struct platform_device *pdev)
 
 	config.drv_data = gauge;
 	config.fwnode = dev_fwnode(dev);
+	config.attr_grp = mt6359p_gauge_groups;
 	gauge->desc = mt6359p_gauge_desc;
 	gauge->desc.no_thermal = IS_ENABLED(CONFIG_THERMAL_OF) && gauge->ntc &&
 				 device_property_present(dev, "#thermal-sensor-cells");

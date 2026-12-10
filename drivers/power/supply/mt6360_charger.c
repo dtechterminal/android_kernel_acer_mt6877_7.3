@@ -577,6 +577,13 @@ static int mt6360_charger_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_USB_TYPE:
 		val->intval = mci->psy_usb_type;
 		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		if (!mci->battery)
+			return -ENODATA;
+		mutex_lock(&mci->window_lock);
+		val->intval = mci->window.stop;
+		mutex_unlock(&mci->window_lock);
+		break;
 	default:
 		ret = -ENODATA;
 	}
@@ -648,6 +655,7 @@ static enum power_supply_property mt6360_charger_properties[] = {
 	POWER_SUPPLY_PROP_PRECHARGE_CURRENT,
 	POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT,
 	POWER_SUPPLY_PROP_USB_TYPE,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
 };
 
 static const struct power_supply_desc mt6360_charger_desc = {
@@ -960,8 +968,13 @@ static void mt6360_charge_window_work(struct work_struct *work)
 		goto out;
 	if (!online) {
 		mci->window.safety_stop = false;
-		/* Keep ownership and CHG_EN low until conditions are read on attach. */
-		goto out;
+		/*
+		 * Keep ownership and CHG_EN low until conditions are read on
+		 * attach. Every VBUS change requeues this work from the
+		 * charger-detect path, so do not poll on battery (D69).
+		 */
+		mutex_unlock(&mci->window_lock);
+		return;
 	}
 
 	if (!power_supply_get_property(mci->battery, POWER_SUPPLY_PROP_CAPACITY,
@@ -1034,6 +1047,8 @@ static ssize_t mt6360_charge_level_store(struct device *dev,
 	mutex_unlock(&mci->window_lock);
 
 	mod_delayed_work(system_percpu_wq, &mci->window_work, 0);
+	/* The battery's charging_policy follows the stop level. */
+	power_supply_changed(mci->psy);
 	return count;
 }
 
