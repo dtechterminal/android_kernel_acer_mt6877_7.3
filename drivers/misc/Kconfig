@@ -630,5 +630,17 @@ config M3_BOOT_GUARD
 	  RTC_DRV_MT6397 and no Linux watchdog driver. Never enable this in a
 	  release image.
 
+config M3_DIAG_RING
+	bool "Acer M3 diagnostic log ring in the metadata partition"
+	depends on M3_BOOT_GUARD && BLOCK && PRINTK
+	select CRC32
+	help
+	  Lab-only (diagnostic boot image C). Writes the kernel log, including
+	  Android init's kmsg output, to a raw ring at the end of the GPT
+	  partition named "metadata" with direct bios, every 15 s, at every
+	  restart and once more after the guard acknowledgement. It never
+	  writes while an ext2/3/4 filesystem extends into the ring. Never
+	  enable this in a release image.
+
 source "drivers/misc/mtk_mddp/Kconfig"
 endmenu

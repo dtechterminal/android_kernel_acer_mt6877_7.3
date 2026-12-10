@@ -64,6 +64,11 @@
 
 /* Implemented by the MT6359 RTC driver in the corresponding test build. */
 int m3_boot_guard_rtc_fastboot(bool set);
+#ifdef CONFIG_M3_DIAG_RING
+void m3_diag_ring_ack(void);
+#else
+static inline void m3_diag_ring_ack(void) { }
+#endif
 
 static unsigned int cap = 900;
 module_param(cap, uint, 0444);
@@ -287,6 +292,7 @@ static int guard_command(const char *command)
 	armed = false;
 	pr_info("boot confirmed at %u s, RTC request kept set and shim watchdog reloaded\n",
 		guard_elapsed());
+	m3_diag_ring_ack();
 unlock:
 	mutex_unlock(&guard_lock);
 	return ret;
