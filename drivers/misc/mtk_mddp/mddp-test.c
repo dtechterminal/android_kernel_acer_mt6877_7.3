@@ -457,10 +457,13 @@ static int __init mock_init(void)
 		ret = PTR_ERR(neigh);
 		goto links;
 	}
-	ret = neigh_update(neigh, station_mac, NUD_PERMANENT, NEIGH_UPDATE_F_OVERRIDE, 0);
+	ret = neigh_update(neigh, station_mac, NUD_PERMANENT,
+			   NEIGH_UPDATE_F_OVERRIDE | NEIGH_UPDATE_F_ADMIN, 0);
 	neigh_release(neigh);
-	if (ret)
+	if (ret) {
+		pr_err("M3_MDDP: client neighbour entry failed (%d)\n", ret);
 		goto links;
+	}
 
 	ret = nf_register_net_hooks(&init_net, mock_hooks, ARRAY_SIZE(mock_hooks));
 	if (ret)
@@ -471,6 +474,7 @@ static int __init mock_init(void)
 	ret = mddp_transport_register(&mock_ops, NULL);
 	if (!ret)
 		return 0;
+	pr_err("M3_MDDP: synthetic transport registration failed (%d)\n", ret);
 	mddp_drv_detach(&wifi_conf, &wifi_handle);
 hooks:
 	nf_unregister_net_hooks(&init_net, mock_hooks, ARRAY_SIZE(mock_hooks));
