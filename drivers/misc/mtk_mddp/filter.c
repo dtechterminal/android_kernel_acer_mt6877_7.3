@@ -44,7 +44,8 @@ static bool mddp_packet_matches(struct sk_buff *skb, const struct nf_conn *ct,
 
 	header = skb_header_pointer(skb, offset, sizeof(*ip), ip);
 	if (!header || header->version != 4 || header->ihl != 5 ||
-	    ip_is_fragment(header) || header->protocol != orig->dst.protonum)
+	    ip_is_fragment(header) || header->protocol != orig->dst.protonum ||
+	    (!reply && header->ttl != MDDP_LEARN_TTL))
 		return false;
 	*ip = *header;
 
@@ -86,7 +87,8 @@ static struct nf_conn *mddp_established(struct sk_buff *skb, bool reply)
 	u8 proto;
 
 	if (!ct || info != (reply ? IP_CT_ESTABLISHED_REPLY : IP_CT_ESTABLISHED) ||
-	    nf_ct_l3num(ct) != NFPROTO_IPV4 || nf_ct_zone(ct)->id != NF_CT_DEFAULT_ZONE_ID)
+	    nf_ct_l3num(ct) != NFPROTO_IPV4 || nf_ct_zone(ct)->id != NF_CT_DEFAULT_ZONE_ID ||
+	    !(READ_ONCE(ct->mark) & MDDP_ACCEPT_MARK))
 		return NULL;
 
 	status = READ_ONCE(ct->status);
@@ -274,15 +276,24 @@ void mddp_filter_reset(struct mddp_path *path)
 	}
 }
 
-int mddp_filter_init(void)
+static bool mddp_hooks_registered;
+
+/* Call with mddp_lock. The hooks exist only while a path is active (D69). */
+int mddp_filter_attach(void)
 {
-	if (!IS_ENABLED(CONFIG_MTK_MDDP_TEST))
+	int ret;
+
+	if (mddp_hooks_registered)
 		return 0;
-	return nf_register_net_hooks(&init_net, mddp_hooks, ARRAY_SIZE(mddp_hooks));
+	ret = nf_register_net_hooks(&init_net, mddp_hooks, ARRAY_SIZE(mddp_hooks));
+	mddp_hooks_registered = !ret;
+	return ret;
 }
 
-void mddp_filter_exit(void)
+void mddp_filter_detach(void)
 {
-	if (IS_ENABLED(CONFIG_MTK_MDDP_TEST))
-		nf_unregister_net_hooks(&init_net, mddp_hooks, ARRAY_SIZE(mddp_hooks));
+	if (!mddp_hooks_registered)
+		return;
+	nf_unregister_net_hooks(&init_net, mddp_hooks, ARRAY_SIZE(mddp_hooks));
+	mddp_hooks_registered = false;
 }

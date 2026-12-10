@@ -7,7 +7,19 @@
 #include <linux/netfilter.h>
 #include <linux/spinlock.h>
 
-#define MDDP_ACCEPT_MARK	BIT(31)
+/*
+ * DTT fast-path mark (D71), bit 30 of the packet and conntrack marks. dtt-netd
+ * sets it in the conntrack mark of connections from devices on the fast path,
+ * and stamps it on the packet mark at forward filter + 20, after its forward
+ * verdict accepted the packet. The forward hook below clears any earlier stamp.
+ */
+#define MDDP_ACCEPT_MARK	BIT(30)
+/*
+ * Original-direction packets are learned only with TTL 63 after forwarding,
+ * that is TTL 64 from the client, so offloaded flows already carry the TTL
+ * that dtt-netd's WAN egress normalisation would set. [verify] modem TTL.
+ */
+#define MDDP_LEARN_TTL		63
 #define MDDP_WITNESS_BITS	8
 #define MDDP_WIFI_NETIF_ID	0x500
 #define MDDP_WIRE_VERSION	2
@@ -49,8 +61,8 @@ struct mddp_path {
 
 extern struct mddp_path __rcu *mddp_active_path;
 
-int mddp_filter_init(void);
-void mddp_filter_exit(void);
+int mddp_filter_attach(void);
+void mddp_filter_detach(void);
 void mddp_filter_reset(struct mddp_path *path);
 
 #endif

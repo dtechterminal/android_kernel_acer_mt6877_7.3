@@ -158,6 +158,7 @@ static void mddp_quiesce(void)
 {
 	RCU_INIT_POINTER(mddp_active_path, NULL);
 	synchronize_net();
+	mddp_filter_detach();
 	if (backend.ops)
 		backend.ops->quiesce(backend.context);
 	mddp_filter_reset(&path);
@@ -279,6 +280,9 @@ static int mddp_activate(const struct mddp_dev_req_act_t *req)
 	}
 
 	ret = backend.ops->bind(backend.context, path.wan, path.lan);
+	if (ret)
+		goto fail;
+	ret = mddp_filter_attach();
 	if (ret)
 		goto fail;
 
@@ -444,13 +448,21 @@ static long mddp_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 static int mddp_open(struct inode *inode, struct file *file)
 {
-	if (current->nsproxy->net_ns != &init_net)
+	if (current->nsproxy->net_ns != &init_net || !capable(CAP_NET_ADMIN))
 		return -EPERM;
 	guard(mutex)(&mddp_lock);
 	if (opened)
 		return -EBUSY;
 	kfifo_reset(&events);
 	opened = true;
+	/*
+	 * D71: the single owner (dtt-netd, SELinux dtt_mddp_device) arms the
+	 * policy by opening the device; release disarms it. Learning still
+	 * needs dtt-netd's fast-path conntrack mark and post-verdict stamp.
+	 * The synthetic test build arms only through its module parameter.
+	 */
+	if (!IS_ENABLED(CONFIG_MTK_MDDP_TEST))
+		WRITE_ONCE(policy_armed, true);
 	return nonseekable_open(inode, file);
 }
 
@@ -837,18 +849,12 @@ static int __init mddp_init(void)
 	int ret;
 
 	spin_lock_init(&path.lock);
-	ret = mddp_filter_init();
-	if (ret)
-		return ret;
 	ret = register_netdevice_notifier(&mddp_netdev_nb);
 	if (ret)
-		goto filter;
+		return ret;
 	ret = misc_register(&mddp_dev);
-	if (!ret)
-		return 0;
-	unregister_netdevice_notifier(&mddp_netdev_nb);
-filter:
-	mddp_filter_exit();
+	if (ret)
+		unregister_netdevice_notifier(&mddp_netdev_nb);
 	return ret;
 }
 
@@ -856,7 +862,6 @@ static void __exit mddp_exit(void)
 {
 	misc_deregister(&mddp_dev);
 	unregister_netdevice_notifier(&mddp_netdev_nb);
-	mddp_filter_exit();
 }
 module_init(mddp_init);
 module_exit(mddp_exit);

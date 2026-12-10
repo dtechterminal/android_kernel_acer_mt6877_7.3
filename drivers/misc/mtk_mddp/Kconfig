@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 config MTK_MDDP_SUPPORT
 	tristate "MediaTek modem-to-Wi-Fi direct path"
-	depends on INET && NF_CONNTRACK
+	depends on INET && NF_CONNTRACK && NF_CONNTRACK_MARK
 	help
 	  Expose the MediaTek MDDP tethering control device and the Wi-Fi
 	  driver's attach API. The device build reports the legacy inactive
