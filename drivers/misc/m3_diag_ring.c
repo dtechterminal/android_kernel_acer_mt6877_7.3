@@ -50,6 +50,13 @@
  *    lines, so a whole-system freeze leaves the step it began on disk. The hooks only
  *    try the ring lock and skip the write when it is busy.
  *
+ * C3f: m3_diag_ring.crumb=1 leaves a time-of-death breadcrumb outside DRAM. Every 100 ms a
+ * pinned hrtimer on each CPU writes TOPRGU NONRST_REG (+0x20), which survives the
+ * watchdog reset and which the next preloader prints ("[RGU] NONRST_REG: 0x...") into
+ * expdb before it overwrites it: bits 31-28 state (1 heartbeat, 2 ring init, 0xc orderly
+ * restart notifier, 0xd restart handler reached, 0xe panic), 27-24 the CPU, 23-0 uptime in
+ * 10 ms units. Linux does not otherwise use NONRST_REG on this phone (it reads 0).
+ *
  * Never overwrites a filesystem: before every write it reads the partition's ext2/3/4
  * superblock and skips the write if blocks_count * block_size reaches the ring region.
  * fs_mgr formats metadata over the whole partition, so once Android has formatted it the
@@ -66,6 +73,8 @@
 #include <linux/init.h>
 #include <linux/kmsg_dump.h>
 #include <linux/m3_bisect.h>
+#include <linux/hrtimer.h>
+#include <linux/panic_notifier.h>
 #include <linux/mm.h>
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
@@ -139,6 +148,10 @@ MODULE_PARM_DESC(trace, "log synthetic uevents, probes, firmware requests and mo
 /* Synchronous ring writes from the m3_trace hooks, M3_SYNC_* bits (C3b). */
 static unsigned int sync;
 module_param(sync, uint, 0644);
+
+/* TOPRGU NONRST_REG breadcrumbs (C3f). */
+static bool crumb;
+module_param(crumb, bool, 0444);
 
 static unsigned int dump = 0x7f;
 module_param(dump, uint, 0444);
@@ -774,6 +787,57 @@ void m3_trace_sync(unsigned int what)
 	mutex_unlock(&ring_lock);
 }
 
+#define RGU_NONRST	0x20
+#define CRUMB_PERIOD_NS	(100 * NSEC_PER_MSEC)
+static DEFINE_PER_CPU(struct hrtimer, crumb_timer);
+
+static void crumb_write(u32 state)
+{
+	u64 t = ktime_get_boottime_ns() / (10 * NSEC_PER_MSEC);
+
+	if (rgu)
+		writel_relaxed(state << 28 | (raw_smp_processor_id() & 0xf) << 24 | (t & 0xffffff),
+			       rgu + RGU_NONRST);
+}
+
+static enum hrtimer_restart crumb_beat(struct hrtimer *t)
+{
+	crumb_write(1);
+	hrtimer_forward_now(t, ns_to_ktime(CRUMB_PERIOD_NS));
+	return HRTIMER_RESTART;
+}
+
+static void crumb_start(void *unused)
+{
+	struct hrtimer *t = this_cpu_ptr(&crumb_timer);
+
+	hrtimer_setup(t, crumb_beat, CLOCK_MONOTONIC, HRTIMER_MODE_REL_PINNED);
+	hrtimer_start(t, ns_to_ktime(CRUMB_PERIOD_NS), HRTIMER_MODE_REL_PINNED);
+}
+
+static int crumb_panic(struct notifier_block *nb, unsigned long action, void *data)
+{
+	crumb_write(0xe);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block crumb_panic_nb = {
+	.notifier_call = crumb_panic,
+	.priority = INT_MAX,
+};
+
+static int crumb_restart(struct notifier_block *nb, unsigned long action, void *data)
+{
+	crumb_write(0xd);
+	return NOTIFY_DONE;
+}
+
+/* Before the PSCI restart handler (priority 129), so a panic that reaches the reset path shows 0xd. */
+static struct notifier_block crumb_restart_nb = {
+	.notifier_call = crumb_restart,
+	.priority = 255,
+};
+
 static void ring_tick(struct work_struct *work)
 {
 	u64 now_ms = ktime_get_boottime_ns() / NSEC_PER_MSEC;
@@ -850,6 +914,8 @@ static int ring_reboot(struct notifier_block *nb, unsigned long action, void *da
 	snprintf(reason, sizeof(reason), "%s %s",
 		 action == SYS_RESTART ? "restart" : action == SYS_POWER_OFF ? "power-off" : "halt",
 		 data ? (const char *)data : "");
+	if (crumb)
+		crumb_write(0xc);
 	mutex_lock(&ring_lock);
 	pull();
 	flush_ring(reason, F_FINAL);
@@ -889,6 +955,13 @@ static int __init m3_diag_ring_init(void)
 		of_node_put(np);
 	}
 	register_reboot_notifier(&ring_reboot_nb);
+	if (crumb && rgu) {
+		crumb_write(2);
+		atomic_notifier_chain_register(&panic_notifier_list, &crumb_panic_nb);
+		register_restart_handler(&crumb_restart_nb);
+		on_each_cpu(crumb_start, NULL, 1);
+		pr_info("NONRST_REG breadcrumbs every 100 ms on %u CPUs\n", num_online_cpus());
+	}
 	mutex_lock(&ring_lock);
 	prev_pstore();
 	pull();

@@ -12,6 +12,7 @@
 #include <linux/cred.h>
 #include <linux/namei.h>
 #include <linux/mm.h>
+#include <linux/m3_trace.h>
 #include <linux/uio.h>
 #include <linux/module.h>
 #include <linux/bpf-cgroup.h>
@@ -598,6 +599,11 @@ static ssize_t proc_sys_call_handler(struct kiocb *iocb, struct iov_iter *iter,
 	if (error)
 		goto out_free_buf;
 
+	if (write && m3_trace_on()) {
+		pr_info("m3_trace: sysctl> %d %s %s \"%.40s\"\n", task_pid_nr(current), current->comm,
+			table->procname, kbuf);
+		m3_trace_sync(M3_SYNC_SYSCTL);
+	}
 	/* careful: calling conventions are nasty here */
 	error = table->proc_handler(table, write, kbuf, &count, &iocb->ki_pos);
 	if (error)

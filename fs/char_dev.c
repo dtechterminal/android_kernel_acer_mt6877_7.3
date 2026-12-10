@@ -6,6 +6,7 @@
  */
 
 #include <linux/init.h>
+#include <linux/m3_trace.h>
 #include <linux/fs.h>
 #include <linux/kdev_t.h>
 #include <linux/slab.h>
@@ -408,7 +409,16 @@ static int chrdev_open(struct inode *inode, struct file *filp)
 
 	replace_fops(filp, fops);
 	if (filp->f_op->open) {
+		bool trace = m3_trace_on() && imajor(inode) != 1;	/* not mem: null, kmsg, ... */
+
+		if (trace) {
+			pr_info("m3_trace: open> %d %s %pD %u:%u\n", task_pid_nr(current),
+				current->comm, filp, imajor(inode), iminor(inode));
+			m3_trace_sync(M3_SYNC_CHRDEV);
+		}
 		ret = filp->f_op->open(inode, filp);
+		if (trace)
+			pr_info("m3_trace: open< %d %pD %d\n", task_pid_nr(current), filp, ret);
 		if (ret)
 			goto out_cdev_put;
 	}

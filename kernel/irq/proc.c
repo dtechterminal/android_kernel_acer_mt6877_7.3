@@ -6,6 +6,7 @@
  */
 
 #include <linux/irq.h>
+#include <linux/m3_trace.h>
 #include <linux/gfp.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
@@ -143,6 +144,11 @@ static ssize_t write_irq_affinity(int type, struct file *file,
 
 	if (!irq_can_set_affinity_usr(irq) || no_irq_affinity)
 		return -EPERM;
+	if (m3_trace_on()) {
+		pr_info("m3_trace: irq> %d %s irq %u %s\n", task_pid_nr(current), current->comm, irq,
+			type ? "list" : "mask");
+		m3_trace_sync(M3_SYNC_IRQ);
+	}
 
 	if (!zalloc_cpumask_var(&new_value, GFP_KERNEL))
 		return -ENOMEM;

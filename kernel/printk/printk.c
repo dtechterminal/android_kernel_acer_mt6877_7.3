@@ -20,6 +20,7 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/kernel.h>
+#include <linux/m3_trace.h>
 #include <linux/mm.h>
 #include <linux/tty.h>
 #include <linux/tty_driver.h>
@@ -802,6 +803,8 @@ static ssize_t devkmsg_write(struct kiocb *iocb, struct iov_iter *from)
 
 	devkmsg_emit(facility, level, "%s", line);
 	kfree(buf);
+	if (m3_trace_on())
+		m3_trace_sync(M3_SYNC_KMSG);
 	return ret;
 }
 

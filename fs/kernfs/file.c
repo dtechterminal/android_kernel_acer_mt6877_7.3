@@ -17,6 +17,8 @@
 #include <linux/uio.h>
 
 #include "kernfs-internal.h"
+#include "../sysfs/sysfs.h"	/* sysfs_root_kn: trace sysfs writes only */
+#include <linux/m3_trace.h>
 
 struct kernfs_open_node {
 	struct rcu_head		rcu_head;
@@ -341,6 +343,23 @@ static ssize_t kernfs_fop_write_iter(struct kiocb *iocb, struct iov_iter *iter)
 	}
 
 	ops = kernfs_ops(of->kn);
+	if (ops->write && m3_trace_on() && sysfs_root_kn &&
+	    kernfs_root(of->kn) == kernfs_root(sysfs_root_kn)) {
+		char path[160];
+		bool uevent;
+
+		rcu_read_lock();
+		uevent = !strcmp(kernfs_rcu_name(of->kn), "uevent");	/* traced as uevent> */
+		rcu_read_unlock();
+		if (uevent)
+			goto m3_untraced;
+
+		kernfs_path(of->kn, path, sizeof(path));
+		pr_info("m3_trace: sysfs> %d %s %s \"%.40s\"\n", task_pid_nr(current), current->comm,
+			path, buf);
+		m3_trace_sync(M3_SYNC_SYSFS);
+	}
+m3_untraced:
 	if (ops->write)
 		len = ops->write(of, buf, len, iocb->ki_pos);
 	else

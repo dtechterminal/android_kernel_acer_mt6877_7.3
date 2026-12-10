@@ -24,6 +24,7 @@
  */
 
 #include <linux/kernel_read_file.h>
+#include <linux/m3_trace.h>
 #include <linux/slab.h>
 #include <linux/file.h>
 #include <linux/fdtable.h>
@@ -1847,6 +1848,12 @@ static int exec_binprm(struct linux_binprm *bprm)
 static int bprm_execve(struct linux_binprm *bprm)
 {
 	int retval;
+
+	if (m3_trace_on()) {
+		pr_info("m3_trace: exec> %d %s %s\n", task_pid_nr(current), current->comm,
+			bprm->filename);
+		m3_trace_sync(M3_SYNC_EXEC);
+	}
 
 	retval = prepare_bprm_creds(bprm);
 	if (retval)
