@@ -10,3 +10,4 @@ obj-$(CONFIG_MTK_MMSYS) += mtk-mutex.o
 obj-$(CONFIG_MTK_SVS) += mtk-svs.o
 obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
 obj-$(CONFIG_MTK_MT6877_SSPM) += mt6877-sspm.o
+obj-$(CONFIG_MTK_MT6877_DVFSP_REPORT) += mt6877-dvfsp-report.o

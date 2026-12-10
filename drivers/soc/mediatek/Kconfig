@@ -13,6 +13,15 @@ config MTK_MT6877_SSPM
 	  started by the boot chain. Use the stock no-map shared reservation
 	  for its control block.
 
+config MTK_MT6877_DVFSP_REPORT
+	bool "Report the MT6877 boot CPU operating points"
+	depends on ARCH_MEDIATEK && OF
+	help
+	  Print, once at boot, the CPU DVFS state the bootloader left in the
+	  MT6877 DVFSP SRAM: the current OPP index of each CPU cluster and the
+	  CCI, and the frequency the SRAM table gives for it when the table is
+	  present. Read-only; it never writes the SRAM or talks to MCUPM.
+
 config MTK_CMDQ
 	tristate "MediaTek CMDQ Support"
 	depends on ARCH_MEDIATEK || COMPILE_TEST
