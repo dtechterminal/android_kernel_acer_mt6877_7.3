@@ -77,6 +77,9 @@ MODULE_PARM_DESC(cap, "seconds after guard start after which the keepalive stops
 static unsigned int keepalive = 10;
 module_param(keepalive, uint, 0444);
 MODULE_PARM_DESC(keepalive, "seconds between keepalive TOPRGU reloads (1-20)");
+static bool noshell;
+module_param(noshell, bool, 0444);
+MODULE_PARM_DESC(noshell, "lab: stop dtt-shell as soon as it runs, so the panel stays on fbcon");
 static bool stay;
 module_param(stay, bool, 0444);
 MODULE_PARM_DESC(stay, "a healthy boot stays up: the script sends \"healthy\", which disarms the guard");
@@ -420,9 +423,22 @@ static const struct proc_ops guard_fops = {
 };
 #endif
 
+/*
+ * Lab (m3_boot_guard.noshell=1): when dtt-shell runs, stop it. Its DRM fd closes, the
+ * DRM core's lastclose restores the fbdev client, and the panel shows fbcon again, so a
+ * later panic or fatal error stays readable on glass.
+ */
+static const char init_rc_noshell[] =
+	"\n"
+	"# Lab: keep the panel on fbcon. dtt-shell is stopped as soon as it runs.\n"
+	"on property:init.svc.dtt-shell=running\n"
+	"    stop dtt-shell\n";
+
 static int init_rc_show(struct seq_file *m, void *unused)
 {
 	seq_puts(m, stay ? init_rc_stay : init_rc);
+	if (noshell)
+		seq_puts(m, init_rc_noshell);
 	return 0;
 }
 
