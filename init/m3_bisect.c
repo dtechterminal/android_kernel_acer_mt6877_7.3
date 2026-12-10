@@ -8,6 +8,8 @@
 #include <linux/notifier.h>
 #include <linux/platform_device.h>
 #include <linux/psci.h>
+#include <linux/string.h>
+#include <linux/timer.h>
 #include <uapi/linux/psci.h>
 
 /* In .data so the packer finds and patches it in the Image file. */
@@ -26,6 +28,31 @@ void m3_bisect_check(unsigned int checkpoint)
 	arm_smccc_smc(PSCI_0_2_FN_SYSTEM_RESET, 0, 0, 0, 0, 0, 0, 0, &res);
 	for (;;)
 		asm volatile("wfi");
+}
+
+/* Checkpoint 8, and 17 one second later from a timer. */
+static void m3_bisect_timer_fn(struct timer_list *t)
+{
+	m3_bisect_check(17);
+}
+static DEFINE_TIMER(m3_bisect_timer, m3_bisect_timer_fn);
+
+void m3_bisect_init_started(void)
+{
+	m3_bisect_check(8);
+	if (READ_ONCE(m3_bisect_cfg.stop) == 17)
+		mod_timer(&m3_bisect_timer, jiffies + HZ);
+}
+
+/* Checkpoints 18 and 19: the first and second successful exec of /system/bin/init. */
+void m3_bisect_exec(const char *filename)
+{
+	static atomic_t execs = ATOMIC_INIT(0);
+	unsigned int stop = READ_ONCE(m3_bisect_cfg.stop);
+
+	if ((stop != 18 && stop != 19) || !filename || strcmp(filename, "/system/bin/init"))
+		return;
+	m3_bisect_check(atomic_inc_return(&execs) == 1 ? 18 : 19);
 }
 
 /* Checkpoint 7: the eMMC host (fstab's 11230000.mmc) bound to its driver. */

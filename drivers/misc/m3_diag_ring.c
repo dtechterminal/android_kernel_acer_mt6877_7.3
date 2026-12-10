@@ -108,6 +108,15 @@ static_assert(sizeof(struct m3_ring_header) <= M3_RING_HEADER);
 static unsigned int fast_period = 2;
 module_param(fast_period, uint, 0444);
 MODULE_PARM_DESC(fast_period, "seconds between writes before fast_until (1-15)");
+/*
+ * Which state reads run: 1 TOPRGU window, 2 /chosen, 4 MT6359 top ranges, 8 RTC range,
+ * 16 SSUSB IPPC, 32 the per-write TOPRGU/keepalive line, 64 USB and deferred-probe state.
+ * The boot-path register dump is 1|2|4|8|16; dump=0x60 keeps only the per-write line and
+ * the device-model state, dump=0x40 does no register or PMIC read at all.
+ */
+static unsigned int dump = 0x7f;
+module_param(dump, uint, 0444);
+MODULE_PARM_DESC(dump, "state reads to run (bitmask, see the source)");
 static unsigned int fast_until = 300;
 module_param(fast_until, uint, 0444);
 MODULE_PARM_DESC(fast_until, "uptime in seconds after which writes are every 15 s");
@@ -518,16 +527,25 @@ static void boot_pmic(unsigned int now)
 	}
 	if (pdev && pdev->dev.parent)
 		map = dev_get_regmap(pdev->dev.parent, NULL);
-	if (map && pdev->dev.driver) {
-		pmic_range(map, "pmic", 0x000, 0x01e);
-		pmic_range(map, "pmic", 0x140, 0x15e);
-		pmic_range(map, "rtc", 0x580, 0x5c2);
+	if (!(dump & (4 | 8))) {
+		pmic_dumped = true;
+		m3_bisect_check(24);
+	} else if (map && pdev->dev.driver) {
+		if (dump & 4) {
+			pmic_range(map, "pmic", 0x000, 0x01e);
+			pmic_range(map, "pmic", 0x140, 0x15e);
+		}
+		m3_bisect_check(24);
+		if (dump & 8)
+			pmic_range(map, "rtc", 0x580, 0x5c2);
 		pmic_dumped = true;
 	} else if (now >= 120) {
 		diag("boot pmic: %s\n", !pdev ? "no mt6359 device" :
 			!map ? "no pwrap regmap" : "mt6359 not bound");
 		pmic_dumped = true;
 	}
+	if (!pmic_dumped)
+		m3_bisect_check(24);	/* not bound yet: no read happened */
 	if (pdev)
 		put_device(&pdev->dev);
 }
@@ -630,26 +648,37 @@ static void ring_tick(struct work_struct *work)
 	unsigned int period = now < fast_until ? fast_period : M3_RING_PERIOD;
 	bool last, due;
 
+	m3_bisect_check(20);
 	mutex_lock(&ring_lock);
 	ticks++;
 	last = acked && ticks >= M3_RING_PERIOD;
 	due = last || now - last_write >= period;
 	if (!stopped) {
-		if (now - last_usb >= 10 || !last_usb) {
-			usb_state(true);
-			last_usb = now;
-		} else if (due) {
-			usb_state(false);
+		if (dump & 64) {
+			if (now - last_usb >= 10 || !last_usb) {
+				usb_state(true);
+				last_usb = now;
+			} else if (due) {
+				usb_state(false);
+			}
+			if (now <= 120 && (now - last_defer >= 10 || !last_defer)) {
+				defer_state();
+				last_defer = now;
+			}
 		}
-		if (now <= 120 && (now - last_defer >= 10 || !last_defer)) {
-			defer_state();
-			last_defer = now;
-		}
-		boot_rgu();
-		boot_chosen();
+		m3_bisect_check(21);
+		if (dump & 1)
+			boot_rgu();
+		m3_bisect_check(22);
+		if (dump & 2)
+			boot_chosen();
+		m3_bisect_check(23);
 		boot_pmic(now);
-		boot_ippc();
-		if (due)
+		m3_bisect_check(25);
+		if (dump & 16)
+			boot_ippc();
+		m3_bisect_check(26);
+		if (due && (dump & 32))
 			rgu_state(now_ms);
 		m3_bisect_check(9);
 	}
@@ -730,8 +759,8 @@ static int __init m3_diag_ring_init(void)
 	pull();
 	mutex_unlock(&ring_lock);
 	queue_delayed_work(ring_wq, &ring_work, HZ);
-	pr_info("collecting the kernel log for the %s partition ring every %u s until %u s, then every %u s\n",
-		M3_RING_PART, fast_period, fast_until, M3_RING_PERIOD);
+	pr_info("collecting the kernel log for the %s partition ring every %u s until %u s, then every %u s (dump=%#x)\n",
+		M3_RING_PART, fast_period, fast_until, M3_RING_PERIOD, dump);
 	return 0;
 }
 late_initcall(m3_diag_ring_init);

@@ -58,6 +58,7 @@
 #include <linux/cn_proc.h>
 #include <linux/audit.h>
 #include <linux/kmod.h>
+#include <linux/m3_bisect.h>
 #include <linux/fsnotify.h>
 #include <linux/fs_struct.h>
 #include <linux/oom.h>
@@ -1875,6 +1876,7 @@ static int bprm_execve(struct linux_binprm *bprm)
 	rseq_execve(current);
 	/* execve succeeded */
 	current->in_execve = 0;
+	m3_bisect_exec(bprm->filename);
 	user_events_execve(current);
 	acct_update_integrals(current);
 	task_numa_free(current, false);

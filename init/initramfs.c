@@ -9,6 +9,7 @@
 #include <linux/fs_struct.h>
 #include <linux/hex.h>
 #include <linux/init.h>
+#include <linux/m3_bisect.h>
 #include <linux/init_syscalls.h>
 #include <linux/kstrtox.h>
 #include <linux/memblock.h>
@@ -765,6 +766,7 @@ static void __init do_populate_rootfs(void *unused, async_cookie_t cookie)
 	initrd_end = 0;
 
 	init_flush_fput();
+	m3_bisect_check(14);
 }
 
 static ASYNC_DOMAIN_EXCLUSIVE(initramfs_domain);

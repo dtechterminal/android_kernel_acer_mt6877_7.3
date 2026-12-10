@@ -23,6 +23,7 @@
 #include <linux/init.h>
 #include <linux/module.h>
 #include <linux/kthread.h>
+#include <linux/m3_bisect.h>
 #include <linux/wait.h>
 #include <linux/async.h>
 #include <linux/pm_domain.h>
@@ -367,6 +368,7 @@ static int deferred_probe_initcall(void)
 	if (!IS_ENABLED(CONFIG_MODULES))
 		fw_devlink_probing_done();
 
+	m3_bisect_check(13);
 	return 0;
 }
 late_initcall(deferred_probe_initcall);

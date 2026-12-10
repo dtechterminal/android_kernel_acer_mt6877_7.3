@@ -1445,6 +1445,8 @@ static void __init do_initcalls(void)
 		do_initcall_level(level, command_line);
 		if (level == 1)
 			m3_bisect_check(6);
+		if (level == ARRAY_SIZE(initcall_levels) - 2)
+			m3_bisect_check(12);
 	}
 
 	kfree(command_line);
@@ -1580,7 +1582,9 @@ static int __ref kernel_init(void *unused)
 	kgdb_free_init_mem();
 	exit_boot_config();
 	free_initmem();
+	m3_bisect_check(15);
 	mark_readonly();
+	m3_bisect_check(16);
 
 	/*
 	 * Kernel mappings are now finalized - update the userspace page-table
@@ -1595,7 +1599,7 @@ static int __ref kernel_init(void *unused)
 
 	do_sysctl_args();
 
-	m3_bisect_check(8);
+	m3_bisect_init_started();
 	if (ramdisk_execute_command) {
 		ret = run_init_process(ramdisk_execute_command);
 		if (!ret)

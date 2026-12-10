@@ -14,6 +14,15 @@
  *   4  after time_init and console_init    9  diag ring: first tick's state dump done
  *   5  before the first early_initcall    10  diag ring: first write to metadata done
  *  11  primary_entry, MMU off (TOPRGU SWRST, the shim's reset method)
+ * Second set (between 7 and 8, then between 8 and 9):
+ *  12  late initcall level done           17  /init + 1 s (timer armed at 8)
+ *  13  deferred-probe flush done          18  first exec of /system/bin/init (selinux_setup)
+ *  14  initramfs unpack done              19  second exec of /system/bin/init (second_stage)
+ *  15  free_initmem done                  20  diag ring first tick, before any read
+ *  16  mark_readonly done                 21  ring: after USB and deferred-probe state
+ *  22  ring: after the TOPRGU window      23  ring: after the /chosen dump
+ *  24  ring: after the MT6359 top ranges  25  ring: after the RTC range
+ *  26  ring: after the SSUSB IPPC dump    (9: after the per-write TOPRGU line)
  * Checkpoint 0 (shim entry) is a shim build option, not a kernel one.
  */
 #ifndef _LINUX_M3_BISECT_H
@@ -33,8 +42,12 @@ struct m3_bisect_cfg {
 #ifdef CONFIG_M3_BISECT
 extern struct m3_bisect_cfg m3_bisect_cfg;
 void m3_bisect_check(unsigned int checkpoint);
+void m3_bisect_init_started(void);
+void m3_bisect_exec(const char *filename);
 #else
 static inline void m3_bisect_check(unsigned int checkpoint) { }
+static inline void m3_bisect_init_started(void) { }
+static inline void m3_bisect_exec(const char *filename) { }
 #endif
 #endif /* __ASSEMBLY__ */
 #endif
