@@ -840,8 +840,10 @@ _request_firmware(const struct firmware **firmware_p, const char *name,
 		ret = -EINVAL;
 		goto out;
 	}
-	if (m3_trace_on())
+	if (m3_trace_on()) {
 		pr_info("m3_trace: firmware %s for %s\n", name, device ? dev_name(device) : "-");
+		m3_trace_sync(M3_SYNC_FIRMWARE);
+	}
 
 
 	/*

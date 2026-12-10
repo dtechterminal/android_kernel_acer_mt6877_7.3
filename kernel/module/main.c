@@ -3159,8 +3159,10 @@ static noinline int do_init_module(struct module *mod)
 
 	do_mod_ctors(mod);
 	/* Start the module */
-	if (m3_trace_on())
+	if (m3_trace_on()) {
 		pr_info("m3_trace: module> %s\n", mod->name);
+		m3_trace_sync(M3_SYNC_MODULE);
+	}
 	if (mod->init != NULL)
 		ret = do_one_initcall(mod->init);
 	if (m3_trace_on())

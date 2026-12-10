@@ -35,6 +35,21 @@
  * The ring runs on its own high-priority workqueue, so a wedged system_wq (which also
  * carries the guard keepalive) does not stop it.
  *
+ * C3b additions:
+ *  - Previous boot's pstore: at init (late_initcall, before /init; ramoops registers at
+ *    postcore), every record the pstore backend still holds (dmesg-, console- and
+ *    pmsg-ramoops) is copied to the head of this boot's data, before any kernel log, as a
+ *    binary-safe section: "m3_prev_pstore: begin ..." line, then per record a
+ *    "m3_prev_pstore: record ... bytes=N" line, N raw bytes (dmesg may be raw deflate,
+ *    compressed=1) and a newline, then "m3_prev_pstore: end ...". extract-ring.py writes
+ *    them out as prev-pstore-*.txt. Note that this phone's LK (kedump) copies an older
+ *    pstore image from expdb over the ramoops DRAM region on boots where it finds a valid
+ *    KEDUMP copy there, so these records may be that copy rather than the previous boot.
+ *  - m3_diag_ring.sync (bit mask, default 0): synchronous ring writes from the m3_trace
+ *    hooks (include/linux/m3_trace.h) right after probe>, uevent>, firmware and module>
+ *    lines, so a whole-system freeze leaves the step it began on disk. The hooks only
+ *    try the ring lock and skip the write when it is busy.
+ *
  * Never overwrites a filesystem: before every write it reads the partition's ext2/3/4
  * superblock and skips the write if blocks_count * block_size reaches the ring region.
  * fs_mgr formats metadata over the whole partition, so once Android has formatted it the
@@ -59,6 +74,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/pstore.h>
 #include <linux/regmap.h>
 #include <linux/reboot.h>
 #include <linux/string.h>
@@ -70,6 +86,7 @@
 #include <linux/workqueue.h>
 
 #include "../base/base.h"	/* device_private: deferred-probe list and reason */
+#include "../../fs/pstore/internal.h"	/* psinfo, pstore_record_init() */
 
 #define M3_RING_REGION		(16U << 20)
 #define M3_RING_SLOTS		4U
@@ -119,6 +136,10 @@ MODULE_PARM_DESC(fast_period, "seconds between writes before fast_until (1-15)")
 bool m3_trace = true;
 module_param_named(trace, m3_trace, bool, 0644);
 MODULE_PARM_DESC(trace, "log synthetic uevents, probes, firmware requests and module inits after /init");
+/* Synchronous ring writes from the m3_trace hooks, M3_SYNC_* bits (C3b). */
+static unsigned int sync;
+module_param(sync, uint, 0644);
+
 static unsigned int dump = 0x7f;
 module_param(dump, uint, 0444);
 MODULE_PARM_DESC(dump, "state reads to run (bitmask, see the source)");
@@ -142,6 +163,8 @@ static char *line, *state, *usb_prev;
 static void __iomem *rgu;
 static struct workqueue_struct *ring_wq;
 static bool rgu_dumped, pmic_dumped, chosen_dumped, ippc_dumped;
+static bool ready, prev_done;
+static unsigned int sync_writes, sync_skipped;
 static void ring_tick(struct work_struct *work);
 static DECLARE_DELAYED_WORK(ring_work, ring_tick);
 
@@ -633,6 +656,9 @@ static void rgu_state(u64 now_ms)
 	bool running = false;
 
 	reloads = m3_boot_guard_reloads(&running);
+	if (sync)
+		diag("t=%llu.%03llu sync=%#x sync_writes=%u sync_skipped=%u\n",
+		     now_ms / 1000, now_ms % 1000, sync, sync_writes, sync_skipped);
 	if (!rgu) {
 		diag("t=%llu.%03llu cpus=%u guard_reloads=%u%s rgu=unmapped\n",
 			now_ms / 1000, now_ms % 1000, num_online_cpus(), reloads,
@@ -644,6 +670,108 @@ static void rgu_state(u64 now_ms)
 		running ? "" : " (keepalive not running)",
 		readl(rgu + 0x00), readl(rgu + 0x04), readl(rgu + 0x0c),
 		readl(rgu + 0x20), readl(rgu + 0x24));
+}
+
+/* At most this much of the previous boot's pstore, so it stays inside the kept head. */
+#define PREV_MAX	(M3_RING_KEEP_HEAD - (64U << 10))
+
+/*
+ * Called with ring_lock held: copy the pstore backend's records (the previous boot's,
+ * as ramoops found them in DRAM at registration) to the head of buf.
+ */
+static void prev_pstore(void)
+{
+	struct pstore_info *psi = READ_ONCE(psinfo);
+	struct pstore_record *rec;
+	unsigned int records = 0, dropped = 0, i;
+	size_t n = 0;
+	char *sec;
+
+	if (prev_done)
+		return;
+	if (!psi) {
+		if (ktime_get_boottime_ns() < 10 * NSEC_PER_SEC)
+			return;
+		prev_done = true;
+		pr_info("m3_prev_pstore: no pstore backend registered by 10 s\n");
+		return;
+	}
+	prev_done = true;
+	sec = vmalloc(PREV_MAX);
+	rec = kzalloc(sizeof(*rec), GFP_KERNEL);
+	if (!sec || !rec) {
+		vfree(sec);
+		kfree(rec);
+		pr_err("m3_prev_pstore: no memory\n");
+		return;
+	}
+	n += scnprintf(sec + n, PREV_MAX - n, "m3_prev_pstore: begin backend=%s bufsize=%zu\n",
+		       psi->name, psi->bufsize);
+	mutex_lock(&psi->read_mutex);
+	if (!psi->open || !psi->open(psi)) {
+		for (i = 0; i < 1024; i++) {
+			ssize_t size;
+			bool fits;
+
+			pstore_record_init(rec, psi);
+			size = psi->read(rec);
+			if (size <= 0) {
+				kvfree(rec->buf);
+				kfree(rec->priv);
+				break;
+			}
+			fits = n + 256 + size + 1 <= PREV_MAX;
+			n += scnprintf(sec + n, PREV_MAX - n,
+				       "m3_prev_pstore: record type=%s id=%llu part=%u count=%d reason=%d "
+				       "compressed=%d ecc=%zd time=%lld.%09ld bytes=%zd dropped=%zd\n",
+				       pstore_type_to_name(rec->type), rec->id, rec->part, rec->count,
+				       rec->reason, rec->compressed, rec->ecc_notice_size,
+				       (long long)rec->time.tv_sec, rec->time.tv_nsec,
+				       fits ? size : 0, fits ? 0 : size);
+			if (fits) {
+				memcpy(sec + n, rec->buf, size);
+				n += size;
+				sec[n++] = '\n';
+			} else {
+				dropped++;
+			}
+			records++;
+			kvfree(rec->buf);
+			kfree(rec->priv);
+		}
+		if (psi->close)
+			psi->close(psi);
+	}
+	mutex_unlock(&psi->read_mutex);
+	n += scnprintf(sec + n, PREV_MAX - n, "m3_prev_pstore: end records=%u dropped=%u bytes=%zu\n",
+		       records, dropped, n);
+	if (len + n <= cap) {
+		memmove(buf + n, buf, len);
+		memcpy(buf, sec, n);
+		len += n;
+		written = 0;
+	}
+	pr_info("m3_prev_pstore: %u records from %s (%u dropped), %zu bytes at the head of the ring data\n",
+		records, psi->name, dropped, n);
+	vfree(sec);
+	kfree(rec);
+}
+
+/* m3_trace hooks: write the ring now, before the step that was just logged runs. */
+void m3_trace_sync(unsigned int what)
+{
+	if (!(READ_ONCE(sync) & what) || !READ_ONCE(ready))
+		return;
+	if (!mutex_trylock(&ring_lock)) {
+		sync_skipped++;
+		return;
+	}
+	if (!stopped) {
+		pull();
+		flush_ring("sync", 0);
+		sync_writes++;
+	}
+	mutex_unlock(&ring_lock);
 }
 
 static void ring_tick(struct work_struct *work)
@@ -687,6 +815,7 @@ static void ring_tick(struct work_struct *work)
 			rgu_state(now_ms);
 		m3_bisect_check(9);
 	}
+	prev_pstore();
 	pull();
 	if (due) {
 		flush_ring(last ? "boot-completed+15s" : "periodic", last ? F_ACKED : 0);
@@ -761,12 +890,17 @@ static int __init m3_diag_ring_init(void)
 	}
 	register_reboot_notifier(&ring_reboot_nb);
 	mutex_lock(&ring_lock);
+	prev_pstore();
 	pull();
+	/* Write the previous boot's pstore now if metadata is already there. */
+	if (prev_done)
+		flush_ring("prev-pstore", 0);
 	mutex_unlock(&ring_lock);
+	WRITE_ONCE(ready, true);
 	m3_bisect_watch_dwork(&ring_work, 27);
 	queue_delayed_work(ring_wq, &ring_work, HZ);
-	pr_info("collecting the kernel log for the %s partition ring every %u s until %u s, then every %u s (dump=%#x)\n",
-		M3_RING_PART, fast_period, fast_until, M3_RING_PERIOD, dump);
+	pr_info("collecting the kernel log for the %s partition ring every %u s until %u s, then every %u s (dump=%#x sync=%#x)\n",
+		M3_RING_PART, fast_period, fast_until, M3_RING_PERIOD, dump, sync);
 	return 0;
 }
 late_initcall(m3_diag_ring_init);

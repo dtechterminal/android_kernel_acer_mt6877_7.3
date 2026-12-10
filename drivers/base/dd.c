@@ -707,8 +707,10 @@ re_probe:
 			goto probe_failed;
 	}
 
-	if (m3_trace_on())
+	if (m3_trace_on()) {
 		pr_info("m3_trace: probe> %s %s\n", dev_name(dev), drv->name);
+		m3_trace_sync(M3_SYNC_PROBE);
+	}
 	ret = call_driver_probe(dev, drv);
 	if (m3_trace_on())
 		pr_info("m3_trace: probe< %s %d\n", dev_name(dev), ret);

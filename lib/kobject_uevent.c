@@ -203,6 +203,7 @@ int kobject_synth_uevent(struct kobject *kobj, const char *buf, size_t count)
 		devpath = kobject_get_path(kobj, GFP_KERNEL);
 		pr_info("m3_trace: uevent> %d %s\n", task_pid_nr(current), devpath ?: kobject_name(kobj));
 		kfree(devpath);
+		m3_trace_sync(M3_SYNC_UEVENT);
 	}
 	r = kobject_action_type(buf, count, &action, &action_args);
 	if (r) {
