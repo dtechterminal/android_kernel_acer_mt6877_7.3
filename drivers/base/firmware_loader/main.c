@@ -10,6 +10,7 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/m3_trace.h>
 #include <linux/capability.h>
 #include <linux/device.h>
 #include <linux/kernel_read_file.h>
@@ -839,6 +840,8 @@ _request_firmware(const struct firmware **firmware_p, const char *name,
 		ret = -EINVAL;
 		goto out;
 	}
+	if (m3_trace_on())
+		pr_info("m3_trace: firmware %s for %s\n", name, device ? dev_name(device) : "-");
 
 
 	/*

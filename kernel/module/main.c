@@ -7,6 +7,7 @@
 
 #define INCLUDE_VERMAGIC
 
+#include <linux/m3_trace.h>
 #include <linux/m3_bisect.h>
 #include <linux/export.h>
 #include <linux/extable.h>
@@ -3158,8 +3159,12 @@ static noinline int do_init_module(struct module *mod)
 
 	do_mod_ctors(mod);
 	/* Start the module */
+	if (m3_trace_on())
+		pr_info("m3_trace: module> %s\n", mod->name);
 	if (mod->init != NULL)
 		ret = do_one_initcall(mod->init);
+	if (m3_trace_on())
+		pr_info("m3_trace: module< %s %d\n", mod->name, ret);
 	m3_bisect_check(41);
 	if (ret < 0) {
 		/*

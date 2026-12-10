@@ -42,6 +42,7 @@
  */
 #define pr_fmt(fmt) "m3_diag_ring: " fmt
 
+#include <linux/m3_trace.h>
 #include <linux/bio.h>
 #include <linux/blkdev.h>
 #include <linux/crc32.h>
@@ -114,6 +115,10 @@ MODULE_PARM_DESC(fast_period, "seconds between writes before fast_until (1-15)")
  * The boot-path register dump is 1|2|4|8|16; dump=0x60 keeps only the per-write line and
  * the device-model state, dump=0x40 does no register or PMIC read at all.
  */
+/* Boot trace (include/linux/m3_trace.h): uevent, probe, firmware and module lines after /init. */
+bool m3_trace = true;
+module_param_named(trace, m3_trace, bool, 0644);
+MODULE_PARM_DESC(trace, "log synthetic uevents, probes, firmware requests and module inits after /init");
 static unsigned int dump = 0x7f;
 module_param(dump, uint, 0444);
 MODULE_PARM_DESC(dump, "state reads to run (bitmask, see the source)");

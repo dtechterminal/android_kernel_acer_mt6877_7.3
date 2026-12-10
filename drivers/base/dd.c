@@ -16,6 +16,7 @@
  * Copyright (c) 2007-2009 Novell Inc.
  */
 
+#include <linux/m3_trace.h>
 #include <linux/debugfs.h>
 #include <linux/device.h>
 #include <linux/delay.h>
@@ -706,7 +707,11 @@ re_probe:
 			goto probe_failed;
 	}
 
+	if (m3_trace_on())
+		pr_info("m3_trace: probe> %s %s\n", dev_name(dev), drv->name);
 	ret = call_driver_probe(dev, drv);
+	if (m3_trace_on())
+		pr_info("m3_trace: probe< %s %d\n", dev_name(dev), ret);
 	if (ret) {
 		/*
 		 * If fw_devlink_best_effort is active (denoted by -EAGAIN), the

@@ -13,6 +13,7 @@
  *	Greg Kroah-Hartman	<greg@kroah.com>
  */
 
+#include <linux/m3_trace.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/kobject.h>
@@ -195,8 +196,14 @@ int kobject_synth_uevent(struct kobject *kobj, const char *buf, size_t count)
 	const char *action_args;
 	struct kobj_uevent_env *env;
 	const char *msg = NULL, *devpath;
+	bool trace = m3_trace_on();
 	int r;
 
+	if (trace) {
+		devpath = kobject_get_path(kobj, GFP_KERNEL);
+		pr_info("m3_trace: uevent> %d %s\n", task_pid_nr(current), devpath ?: kobject_name(kobj));
+		kfree(devpath);
+	}
 	r = kobject_action_type(buf, count, &action, &action_args);
 	if (r) {
 		msg = "unknown uevent action string";
@@ -228,6 +235,8 @@ out:
 				    msg ?: "failed to send uevent");
 		kfree(devpath);
 	}
+	if (trace)
+		pr_info("m3_trace: uevent< %d %s %d\n", task_pid_nr(current), kobject_name(kobj), r);
 	return r;
 }
 
