@@ -34,6 +34,7 @@
 
 #include <linux/init.h>
 #include <linux/io.h>
+#include <linux/m3_bisect.h>
 #include <linux/ktime.h>
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
@@ -157,6 +158,7 @@ static void guard_keepalive(struct work_struct *work)
 {
 	unsigned int elapsed;
 
+	m3_bisect_check(30);
 	mutex_lock(&guard_lock);
 	if (!armed || restarting || reboot_armed || keepalive_stopped)
 		goto unlock;
@@ -461,6 +463,7 @@ static int __init m3_boot_guard_init(void)
 	if (stay)
 		pr_info("stay mode: \"healthy\" at sys.boot_completed=1 or adbd running disarms the guard\n");
 	if (cap) {
+		m3_bisect_watch_dwork(&keepalive_work, 39);
 		schedule_delayed_work(&keepalive_work, (unsigned long)keepalive * HZ);
 		pr_info("waiting for health confirmation: keepalive every %u s up to %u s, then the shim watchdog\n",
 			keepalive, cap);

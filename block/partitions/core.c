@@ -4,6 +4,7 @@
  * Re-organised Feb 1998 Russell King
  * Copyright (C) 2020 Christoph Hellwig
  */
+#include <linux/m3_bisect.h>
 #include <linux/fs.h>
 #include <linux/major.h>
 #include <linux/slab.h>
@@ -256,8 +257,10 @@ static int part_uevent(const struct device *dev, struct kobj_uevent_env *env)
 	const struct block_device *part = dev_to_bdev(dev);
 
 	add_uevent_var(env, "PARTN=%u", bdev_partno(part));
-	if (part->bd_meta_info && part->bd_meta_info->volname[0])
+	if (part->bd_meta_info && part->bd_meta_info->volname[0]) {
 		add_uevent_var(env, "PARTNAME=%s", part->bd_meta_info->volname);
+		m3_bisect_part((const char *)part->bd_meta_info->volname, true);
+	}
 	if (part->bd_meta_info && part->bd_meta_info->uuid[0])
 		add_uevent_var(env, "PARTUUID=%s", part->bd_meta_info->uuid);
 	return 0;
@@ -367,6 +370,8 @@ static struct block_device *add_partition(struct gendisk *disk, int partno,
 	err = device_add(pdev);
 	if (err)
 		goto out_put;
+	if (bdev->bd_meta_info)
+		m3_bisect_part((const char *)bdev->bd_meta_info->volname, false);
 
 	err = -ENOMEM;
 	bdev->bd_holder_dir = kobject_create_and_add("holders", &pdev->kobj);

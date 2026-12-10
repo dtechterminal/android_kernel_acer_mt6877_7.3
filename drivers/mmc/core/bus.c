@@ -8,6 +8,7 @@
  *  MMC card bus driver model
  */
 
+#include <linux/m3_bisect.h>
 #include <linux/export.h>
 #include <linux/device.h>
 #include <linux/err.h>
@@ -381,6 +382,8 @@ int mmc_add_card(struct mmc_card *card)
 	ret = device_add(&card->dev);
 	if (ret)
 		return ret;
+	if (!strcmp(dev_name(mmc_dev(card->host)), "11230000.mmc"))
+		m3_bisect_check(33);
 
 	mmc_card_set_present(card);
 

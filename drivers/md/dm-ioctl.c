@@ -6,6 +6,7 @@
  * This file is released under the GPL.
  */
 
+#include <linux/m3_bisect.h>
 #include "dm-core.h"
 #include "dm-ima.h"
 #include <linux/module.h>
@@ -977,6 +978,7 @@ static int dev_create(struct file *filp, struct dm_ioctl *param, size_t param_si
 	r = dm_create(m, &md);
 	if (r)
 		return r;
+	m3_bisect_check(35);
 
 	r = dm_hash_insert(param->name, *param->uuid ? param->uuid : NULL, md);
 	if (r) {

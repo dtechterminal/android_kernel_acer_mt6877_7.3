@@ -758,6 +758,7 @@ static int __init m3_diag_ring_init(void)
 	mutex_lock(&ring_lock);
 	pull();
 	mutex_unlock(&ring_lock);
+	m3_bisect_watch_dwork(&ring_work, 27);
 	queue_delayed_work(ring_wq, &ring_work, HZ);
 	pr_info("collecting the kernel log for the %s partition ring every %u s until %u s, then every %u s (dump=%#x)\n",
 		M3_RING_PART, fast_period, fast_until, M3_RING_PERIOD, dump);

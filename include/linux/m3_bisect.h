@@ -23,6 +23,20 @@
  *  22  ring: after the TOPRGU window      23  ring: after the /chosen dump
  *  24  ring: after the MT6359 top ranges  25  ring: after the RTC range
  *  26  ring: after the SSUSB IPPC dump    (9: after the per-write TOPRGU line)
+ * Third set (delayed work, first-stage init, the reboot path); "after /init" means after 8:
+ *  27  diag ring's delayed-work timer fired (delayed_work_timer_fn for the ring's work)
+ *  28  first system_percpu_wq work item run after /init
+ *  29  first unbound-pool work item run after /init
+ *  30  guard keepalive first run (system_percpu_wq, guard start + keepalive s)
+ *  31  uevent for the "super" partition after /init (first-stage coldboot reached it)
+ *  32  first successful mount of a device-mapper block device (first-stage /system)
+ *  33  eMMC card on 11230000.mmc added (mmc_add_card)
+ *  34  "super" partition created (add_partition)
+ *  35  first device-mapper device created (DM_DEV_CREATE)
+ *  36  first work item run by any kworker after /init
+ *  37  reboot(2) called with valid magic (e.g. first-stage init's fatal reboot)
+ *  38  kernel_restart: device shutdown done, about to call machine_restart
+ *  39  guard keepalive's delayed-work timer fired
  * Checkpoint 0 (shim entry) is a shim build option, not a kernel one.
  */
 #ifndef _LINUX_M3_BISECT_H
@@ -39,15 +53,27 @@ struct m3_bisect_cfg {
 	u32 stop;
 };
 
+struct super_block;
+
 #ifdef CONFIG_M3_BISECT
 extern struct m3_bisect_cfg m3_bisect_cfg;
 void m3_bisect_check(unsigned int checkpoint);
 void m3_bisect_init_started(void);
 void m3_bisect_exec(const char *filename);
+void m3_bisect_watch_dwork(const void *dwork, unsigned int checkpoint);
+void m3_bisect_dwork_fired(const void *dwork);
+void m3_bisect_work_run(bool system_percpu, bool unbound);
+void m3_bisect_part(const char *volname, bool uevent);
+void m3_bisect_mounted(struct super_block *sb);
 #else
 static inline void m3_bisect_check(unsigned int checkpoint) { }
 static inline void m3_bisect_init_started(void) { }
 static inline void m3_bisect_exec(const char *filename) { }
+static inline void m3_bisect_watch_dwork(const void *dwork, unsigned int checkpoint) { }
+static inline void m3_bisect_dwork_fired(const void *dwork) { }
+static inline void m3_bisect_work_run(bool system_percpu, bool unbound) { }
+static inline void m3_bisect_part(const char *volname, bool uevent) { }
+static inline void m3_bisect_mounted(struct super_block *sb) { }
 #endif
 #endif /* __ASSEMBLY__ */
 #endif

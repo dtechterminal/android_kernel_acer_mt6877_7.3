@@ -8,6 +8,7 @@
  * Heavily rewritten.
  */
 
+#include <linux/m3_bisect.h>
 #include <linux/syscalls.h>
 #include <linux/export.h>
 #include <linux/capability.h>
@@ -3972,6 +3973,8 @@ static int do_new_mount(const struct path *path, const char *fstype,
 		err = -EPERM;
 	if (!err)
 		err = do_new_mount_fc(fc, path, mnt_flags);
+	if (!err && fc->root)
+		m3_bisect_mounted(fc->root->d_sb);
 
 	put_fs_context(fc);
 	return err;

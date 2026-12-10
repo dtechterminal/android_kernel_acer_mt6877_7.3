@@ -28,6 +28,7 @@
 #include <linux/export.h>
 #include <linux/kernel.h>
 #include <linux/sched.h>
+#include <linux/m3_bisect.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/signal.h>
@@ -2601,6 +2602,7 @@ void delayed_work_timer_fn(struct timer_list *t)
 	struct delayed_work *dwork = timer_container_of(dwork, t, timer);
 
 	/* should have been called from irqsafe timer with irq already off */
+	m3_bisect_dwork_fired(dwork);
 	__queue_work(dwork->cpu, dwork->wq, &dwork->work);
 }
 EXPORT_SYMBOL(delayed_work_timer_fn);
@@ -3401,6 +3403,7 @@ __acquires(&pool->lock)
 	 */
 	lockdep_invariant_state(true);
 	trace_workqueue_execute_start(work);
+	m3_bisect_work_run(pwq->wq == system_percpu_wq, pool->cpu < 0);
 	worker->current_func(work);
 	/*
 	 * While we must be careful to not use "work" after this, the trace
