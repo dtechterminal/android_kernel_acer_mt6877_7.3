@@ -28,6 +28,7 @@
 #include <asm/kvm_arm.h>
 #include <asm/memory.h>
 #include <asm/pgtable-hwdef.h>
+#include <linux/m3_bisect.h>
 #include <asm/page.h>
 #include <asm/scs.h>
 #include <asm/smp.h>
@@ -83,6 +84,43 @@
 	 *  x21        primary_entry() .. start_kernel()        FDT pointer passed at boot in x0
 	 */
 SYM_CODE_START(primary_entry)
+#ifdef CONFIG_M3_BISECT
+	/*
+	 * Checkpoint 11, MMU off: TOPRGU software reset exactly as the shim's
+	 * RETURN_PATH_SOFTWARE_RESET does (stock MODE, 100 us, SWRST 0x1209).
+	 * Only x9-x12 are used, so x0-x3 (boot arguments) are untouched.
+	 */
+	adr_l	x9, m3_bisect_cfg
+	ldr	w9, [x9, #M3_BISECT_MAGIC_BYTES]
+	cmp	w9, #11
+	b.ne	.Lm3_bisect_not_11
+	mov_q	x12, 0x10007000
+	ldr	w9, [x12]
+	mov	w10, #0x58
+	bic	w9, w9, w10
+	mov_q	x10, 0x22000004
+	orr	w9, w9, w10
+	str	w9, [x12]
+	dsb	sy
+	mrs	x9, cntfrq_el0
+	mov	x10, #10000
+	udiv	x9, x9, x10
+	add	x9, x9, #1
+	isb
+	mrs	x10, cntpct_el0
+.Lm3_bisect_settle:
+	mrs	x11, cntpct_el0
+	sub	x11, x11, x10
+	cmp	x11, x9
+	b.lo	.Lm3_bisect_settle
+	mov	w9, #0x1209
+	str	w9, [x12, #0x14]
+	dsb	sy
+.Lm3_bisect_wait:
+	wfi
+	b	.Lm3_bisect_wait
+.Lm3_bisect_not_11:
+#endif
 	bl	record_mmu_state
 	bl	preserve_boot_args
 
@@ -224,6 +262,19 @@ SYM_FUNC_START_LOCAL(__primary_switched)
 	adr_l	x8, vectors			// load VBAR_EL1 with virtual
 	msr	vbar_el1, x8			// vector table address
 	isb
+#ifdef CONFIG_M3_BISECT
+	/* Checkpoint 1: MMU on, kernel mapping live. PSCI SYSTEM_RESET; x8/x9 only. */
+	adr_l	x8, m3_bisect_cfg
+	ldr	w9, [x8, #M3_BISECT_MAGIC_BYTES]
+	cmp	w9, #1
+	b.ne	.Lm3_bisect_not_1
+	mov_q	x0, 0x84000009
+	smc	#0
+.Lm3_bisect_spin:
+	wfi
+	b	.Lm3_bisect_spin
+.Lm3_bisect_not_1:
+#endif
 
 	stp	x29, x30, [sp, #-16]!
 	mov	x29, sp

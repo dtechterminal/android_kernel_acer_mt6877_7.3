@@ -49,6 +49,7 @@
 #include <linux/fs.h>
 #include <linux/init.h>
 #include <linux/kmsg_dump.h>
+#include <linux/m3_bisect.h>
 #include <linux/mm.h>
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
@@ -335,6 +336,8 @@ static void flush_ring(const char *reason, u32 extra)
 		pr_err("header write failed: %d\n", ret);
 	else if (seq == 1 || extra)
 		pr_info("boot %u seq %u: %zu bytes (%s)\n", boot, seq, len, reason);
+	if (!ret)
+		m3_bisect_check(10);
 out:
 	if (page)
 		free_page((unsigned long)page);
@@ -648,6 +651,7 @@ static void ring_tick(struct work_struct *work)
 		boot_ippc();
 		if (due)
 			rgu_state(now_ms);
+		m3_bisect_check(9);
 	}
 	pull();
 	if (due) {

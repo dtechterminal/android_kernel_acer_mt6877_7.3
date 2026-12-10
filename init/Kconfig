@@ -2375,3 +2375,11 @@ config ARCH_HAS_SYSCALL_WRAPPER
 	def_bool n
 
 source "init/Kconfig.gki"
+
+config M3_BISECT
+	bool "Acer M3 lab boot bisect checkpoints"
+	depends on ARM64 && HAVE_ARM_SMCCC
+	help
+	  Lab-only. Resets the board at one patchable boot checkpoint so the
+	  time until LK fastboot returns shows how far the boot got. Never
+	  enable this in a release image.
