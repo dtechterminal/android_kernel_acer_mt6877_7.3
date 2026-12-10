@@ -39,6 +39,7 @@ static struct {
 } wifi_region;
 static const u8 station_mac[] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
 static bool active;
+static u8 client_ttl = MDDP_LEARN_TTL;
 static bool bad_ack;
 static unsigned int learns, drained, faults;
 module_param(bad_ack, bool, 0600);
@@ -279,6 +280,8 @@ static struct nf_conn *mock_conn(u8 proto, int dir)
 		return ct;
 	refcount_set(&ct->ct_general.use, 1);
 	ct->status = IPS_CONFIRMED | IPS_SRC_NAT | IPS_SRC_NAT_DONE | IPS_SEEN_REPLY | IPS_ASSURED;
+	/* D71: dtt-netd marks connections from fast-path devices. */
+	ct->mark = MDDP_ACCEPT_MARK;
 	if (proto == IPPROTO_TCP)
 		ct->proto.tcp.state = TCP_CONNTRACK_ESTABLISHED;
 	return ct;
@@ -309,7 +312,7 @@ static int mock_forward(struct nf_conn *ct, enum test_verdict verdict,
 	skb->mark = forged_mark ? MDDP_ACCEPT_MARK : 0;
 	ip->ihl = 5;
 	ip->version = 4;
-	ip->ttl = 63;
+	ip->ttl = reply ? 63 : client_ttl;
 	ip->protocol = proto;
 	ip->tot_len = htons(len);
 	ip->saddr = reply ? TARGET_ADDR : PUBLIC_ADDR;
@@ -374,6 +377,25 @@ static int run_proto(u8 proto)
 	}
 	clear_bit(IPS_OFFLOAD_BIT, &ct->status);
 
+	/* D71: an accepted, stamped flow of a device not on the fast path. */
+	WRITE_ONCE(ct->mark, 0);
+	if (mock_forward(ct, STAMP, IP_CT_ESTABLISHED_REPLY, wan, lan, false, false) ||
+	    mock_forward(ct, STAMP, IP_CT_ESTABLISHED, lan, wan, false, false) ||
+	    learns != before) {
+		pr_err("M3_MDDP: unselected device exclusion failed\n");
+		goto done;
+	}
+	WRITE_ONCE(ct->mark, MDDP_ACCEPT_MARK);
+	/* A client TTL other than 64 stays on the CPU path, where tc sets 64. */
+	client_ttl = 127;
+	if (mock_forward(ct, STAMP, IP_CT_ESTABLISHED, lan, wan, false, false) ||
+	    learns != before) {
+		client_ttl = MDDP_LEARN_TTL;
+		pr_err("M3_MDDP: TTL normalisation exclusion failed\n");
+		goto done;
+	}
+	client_ttl = MDDP_LEARN_TTL;
+
 	if (mock_forward(ct, STAMP, IP_CT_ESTABLISHED, lan, wan, false, false) ||
 	    mock_forward(ct, STAMP, IP_CT_ESTABLISHED, lan, wan, false, false) ||
 	    learns != before + 1 || faults) {
@@ -382,7 +404,7 @@ static int run_proto(u8 proto)
 		goto done;
 	}
 	ret = 0;
-	pr_info("M3_MDDP: %s learned one admitted established SNAT flow; new, denied, WAN-origin, forged-mark, wg0 and flowtable cases skipped\n",
+	pr_info("M3_MDDP: %s learned one admitted established SNAT flow; new, denied, WAN-origin, forged-mark, wg0, flowtable, unselected and TTL-127 cases skipped\n",
 		proto == IPPROTO_TCP ? "TCP" : "UDP");
 done:
 	/* This synthetic entry never belonged to the NAT by-source hash. */
