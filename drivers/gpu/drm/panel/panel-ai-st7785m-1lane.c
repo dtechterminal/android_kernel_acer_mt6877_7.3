@@ -20,7 +20,13 @@ struct st7785m_panel {
 	struct drm_panel panel;
 	struct mipi_dsi_device *dsi;
 	struct iio_channel *touch_id;
+	/* LK left the panel initialised and showing its logo (D70). */
+	bool handover;
 };
+
+static bool handover = true;
+module_param(handover, bool, 0444);
+MODULE_PARM_DESC(handover, "Adopt a panel the bootloader initialised (default: on)");
 
 struct st7785m_command {
 	bool generic;
@@ -138,6 +144,28 @@ static bool st7785m_uses_low_id(struct st7785m_panel *ctx)
 	       voltage < 1000;
 }
 
+/*
+ * LK's display init leaves the reset line released and reports its
+ * framebuffer in /chosen; only then is there a running panel to adopt.
+ */
+static bool st7785m_bootloader_left_on(struct gpio_desc *reset)
+{
+	struct device_node *chosen;
+	bool drawn;
+
+	if (!handover)
+		return false;
+	chosen = of_find_node_by_path("/chosen");
+	drawn = chosen && of_property_present(chosen, "atag,videolfb-fb_base_l");
+	of_node_put(chosen);
+	/*
+	 * Logical 0 on the active-low line is the released (high) level; a
+	 * line whose level cannot be read (-EIO) is not adopted. Probe then
+	 * drives the same released level as an output.
+	 */
+	return drawn && gpiod_get_value_cansleep(reset) == 0;
+}
+
 static int st7785m_prepare(struct drm_panel *panel)
 {
 	static const u8 wake[] = { MIPI_DCS_EXIT_SLEEP_MODE, 0 };
@@ -147,6 +175,19 @@ static int st7785m_prepare(struct drm_panel *panel)
 	struct gpio_desc *reset;
 	size_t count;
 	int ret;
+
+	/*
+	 * The first prepare after boot adopts LK's panel: it is out of reset,
+	 * awake and initialised with the same stock tables, and the display
+	 * path keeps scanning out its logo. Resetting it here would blank the
+	 * screen for about half a second before the shell's first frame, which
+	 * is the same logo. Later prepares (after unprepare) run in full.
+	 */
+	if (ctx->handover) {
+		ctx->handover = false;
+		dev_info(dev, "adopting the bootloader-initialised panel\n");
+		return 0;
+	}
 
 	if (st7785m_uses_low_id(ctx)) {
 		commands = st7785m_low_id;
@@ -207,6 +248,7 @@ static int st7785m_unprepare(struct drm_panel *panel)
 	struct gpio_desc *reset;
 	int ret;
 
+	ctx->handover = false;
 	ret = mipi_dsi_dcs_set_display_off(ctx->dsi);
 	if (ret < 0)
 		dev_warn(dev, "display-off command failed: %d\n", ret);
@@ -288,6 +330,7 @@ static int st7785m_probe(struct mipi_dsi_device *dsi)
 	reset = devm_gpiod_get(dev, "reset", GPIOD_ASIS);
 	if (IS_ERR(reset))
 		return dev_err_probe(dev, PTR_ERR(reset), "reset unavailable\n");
+	ctx->handover = st7785m_bootloader_left_on(reset);
 	if (gpiod_is_active_low(reset))
 		ret = gpiod_direction_output(reset, 0);
 	else

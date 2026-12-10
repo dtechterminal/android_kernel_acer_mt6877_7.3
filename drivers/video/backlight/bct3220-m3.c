@@ -59,6 +59,25 @@ static int bct3220_program(struct bct3220 *chip, int level)
 	return ret;
 }
 
+static bool handover = true;
+module_param(handover, bool, 0444);
+MODULE_PARM_DESC(handover, "Keep a backlight the bootloader left on (default: on)");
+
+/* LK reports its framebuffer in /chosen when it drew the boot logo. */
+static bool bct3220_inherited_on(struct gpio_desc *enable)
+{
+	struct device_node *chosen;
+	bool drawn;
+
+	if (!handover)
+		return false;
+	chosen = of_find_node_by_path("/chosen");
+	drawn = chosen && of_property_present(chosen, "atag,videolfb-fb_base_l");
+	of_node_put(chosen);
+	/* A line whose level cannot be read (-EIO) is not adopted. */
+	return drawn && gpiod_get_value(enable) == 1;
+}
+
 static int bct3220_update_status(struct backlight_device *backlight)
 {
 	struct bct3220 *chip = bl_get_data(backlight);
@@ -110,7 +129,7 @@ static int bct3220_probe(struct platform_device *pdev)
 	if (!chip)
 		return -ENOMEM;
 
-	chip->enable = devm_gpiod_get(dev, "enable", GPIOD_OUT_LOW);
+	chip->enable = devm_gpiod_get(dev, "enable", GPIOD_ASIS);
 	if (IS_ERR(chip->enable))
 		return dev_err_probe(dev, PTR_ERR(chip->enable), "enable GPIO unavailable\n");
 	if (gpiod_cansleep(chip->enable))
@@ -123,6 +142,27 @@ static int bct3220_probe(struct platform_device *pdev)
 		if (level > props.max_brightness)
 			return -EINVAL;
 		props.brightness = level;
+	}
+
+	/*
+	 * The bootloader lights the panel for its logo (D70). Keep that
+	 * backlight on and adopt it as the default level, so the logo stays
+	 * visible until the first DRM commit; the next brightness write
+	 * reprograms the controller. Otherwise start dark, as before.
+	 */
+	if (bct3220_inherited_on(chip->enable)) {
+		/* Drive the level LK left, without a low edge. */
+		ret = gpiod_direction_output(chip->enable, 1);
+		if (ret)
+			return dev_err_probe(dev, ret, "cannot hold the backlight on\n");
+		props.power = BACKLIGHT_POWER_ON;
+		chip->applied_level = props.brightness < BCT3220_FIRST_LEVEL ?
+				      0 : props.brightness;
+		dev_info(dev, "keeping the bootloader backlight on\n");
+	} else {
+		ret = gpiod_direction_output(chip->enable, 0);
+		if (ret)
+			return dev_err_probe(dev, ret, "cannot switch the backlight off\n");
 	}
 
 	ret = devm_add_action_or_reset(dev, bct3220_disable, chip);
