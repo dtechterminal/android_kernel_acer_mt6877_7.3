@@ -347,6 +347,48 @@ static struct platform_driver mtk_rtc_driver = {
 	.probe	= mtk_rtc_probe,
 };
 
+#ifdef CONFIG_M3_BOOT_GUARD
+static int m3_boot_guard_match_rtc(struct device *dev, const void *unused)
+{
+	return !strcmp(to_platform_device(dev)->name, "mt6359-rtc");
+}
+
+int m3_boot_guard_rtc_fastboot(bool set);
+int m3_boot_guard_rtc_fastboot(bool set)
+{
+	const unsigned int mask = BIT(13);
+	unsigned int value = set ? mask : 0;
+	struct mt6397_rtc *rtc;
+	unsigned int actual;
+	struct device *dev;
+	int ret = -ENODEV;
+
+	dev = driver_find_device(&mtk_rtc_driver.driver, NULL, NULL,
+				 m3_boot_guard_match_rtc);
+	if (!dev)
+		return ret;
+	device_lock(dev);
+	rtc = dev_get_drvdata(dev);
+	/* MT6359 uses the MT6358 register layout, relative to BBPU. */
+	if (dev->driver != &mtk_rtc_driver.driver || !rtc || rtc->addr_base != 0x588)
+		goto put;
+
+	mutex_lock(&rtc->lock);
+	ret = regmap_update_bits(rtc->regmap, rtc->addr_base + 0x2c, mask, value);
+	if (!ret)
+		ret = mtk_rtc_write_trigger(rtc);
+	if (!ret)
+		ret = regmap_read(rtc->regmap, rtc->addr_base + 0x2c, &actual);
+	if (!ret && (actual & mask) != value)
+		ret = -EIO;
+	mutex_unlock(&rtc->lock);
+put:
+	device_unlock(dev);
+	put_device(dev);
+	return ret;
+}
+#endif
+
 module_platform_driver(mtk_rtc_driver);
 
 MODULE_LICENSE("GPL v2");

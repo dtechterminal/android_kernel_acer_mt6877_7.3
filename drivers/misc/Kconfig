@@ -617,11 +617,18 @@ source "drivers/misc/rp1/Kconfig"
 source "drivers/misc/issei/Kconfig"
 config M3_BOOT_GUARD
 	bool "Acer M3 test boot guard"
-	depends on ARM64 && ARCH_MEDIATEK && OF && PROC_FS
+	depends on ARM64 && ARCH_MEDIATEK && OF && PROC_FS && SYSCTL && RTC_DRV_MT6397=y
 	help
-	  Arm the TOPRGU bootloader reboot mode during a test boot and
-	  return to fastboot unless userspace confirms the boot through
-	  /proc/m3_boot_guard. Enable this only in the Acer M3 test image.
+	  Lab-only guard for the RTC-arming boot shim. The shim starts the
+	  TOPRGU watchdog and sets MT6359 RTC_PDN1 bit 13, the stock LK
+	  fastboot request; the guard never clears it. A kernel keepalive
+	  reloads TOPRGU until "ok" or m3_boot_guard.cap seconds. "ok"
+	  (/proc/m3_boot_guard or sysctl kernel.hung_task_m3_boot_guard)
+	  keeps the request set and reloads the watchdog once; "reboot" arms
+	  it single stage and restarts into the bootloader. The guard also
+	  serves /proc/m3_boot_guard_init.rc for androidboot.init_rc. Needs
+	  RTC_DRV_MT6397 and no Linux watchdog driver. Never enable this in a
+	  release image.
 
 source "drivers/misc/mtk_mddp/Kconfig"
 endmenu

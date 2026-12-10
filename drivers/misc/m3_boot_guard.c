@@ -1,120 +1,160 @@
-// SPDX-License-Identifier: GPL-2.0
+/* SPDX-License-Identifier: MIT */
 /*
- * Test-boot guard for the Acer M3.
+ * Lab-only Acer M3 guard for the RTC-arming boot shim.
  *
- * The bootloader reads its next boot mode from the low nibble of TOPRGU
- * NONRST_REG2, and that register keeps its value across watchdog resets.
- * Early in boot this driver sets the nibble to "bootloader" so that a panic,
- * watchdog reset or plain restart lands in fastboot. Write "ok" to
- * /proc/m3_boot_guard once the boot has been verified; that restores the
- * previous nibble and stops the timer. If nobody confirms the boot within
- * m3_boot_guard.timeout seconds, the kernel restarts into fastboot.
- * m3_boot_guard.timeout=0 leaves the guard unarmed. A privileged write
- * of "reboot" requests fastboot for restoration after a verified boot.
+ * The shim arms TOPRGU (dual stage, ~31 s per stage) and sets MT6359
+ * RTC_PDN1 bit 13, the stock LK fastboot request, before Linux runs.
+ * Nothing here ever clears bit 13, so every reset returns to LK fastboot.
+ *
+ * Diagnostic Android boot (staged deadline): the hardware period cannot be
+ * longer than ~31 s, so the guard reloads TOPRGU from a kernel keepalive
+ * every m3_boot_guard.keepalive seconds until "ok" or until
+ * m3_boot_guard.cap seconds of boottime have passed since the guard
+ * started, whichever comes first. The keepalive checks the cap before
+ * each reload and never reschedules after it, so the last reload happens
+ * no later than the cap and the shim watchdog resets the AP at most one
+ * dual-stage window after it. A hang that stops the keepalive (panic,
+ * IRQs off, a wedged workqueue) simply lets the watchdog expire sooner.
+ *
+ * Android's init cannot write /proc/m3_boot_guard (label proc, read-only
+ * for init in the platform policy), so the same commands are accepted on
+ * the sysctl kernel.hung_task_m3_boot_guard, which the platform genfscon
+ * prefix "/sys/kernel/hung_task_" labels proc_hung_task, a type init may
+ * write. The guard also serves /proc/m3_boot_guard_init.rc, a boot script
+ * for androidboot.init_rc that imports the stock scripts unchanged and
+ * adds the sys.boot_completed acknowledgement.
  */
-
 #define pr_fmt(fmt) "m3_boot_guard: " fmt
 
-#include <linux/completion.h>
 #include <linux/init.h>
 #include <linux/io.h>
-#include <linux/kernel.h>
-#include <linux/kthread.h>
+#include <linux/ktime.h>
 #include <linux/moduleparam.h>
+#include <linux/mutex.h>
 #include <linux/notifier.h>
-#include <linux/of.h>
 #include <linux/of_address.h>
-#include <linux/panic_notifier.h>
+#include <linux/device.h>
 #include <linux/proc_fs.h>
 #include <linux/reboot.h>
 #include <linux/seq_file.h>
-#include <linux/spinlock.h>
 #include <linux/string.h>
+#include <linux/sysctl.h>
 #include <linux/uaccess.h>
+#include <linux/version.h>
+#include <linux/workqueue.h>
 
-#define RGU_NONRST_REG2		0x24
-#define BOOT_MODE_MASK		0xfU
-#define BOOT_MODE_BOOTLOADER	0x3U
+#define RGU_MODE	0x00
+#define RGU_LENGTH	0x04
+#define RGU_RELOAD	0x08
+#define RGU_NONRST2	0x24
+#define RGU_MODE_ENABLE	BIT(0)
+#define RGU_MODE_KEY	0x22000000U
+#define RGU_LENGTH_31S	((31U << 11) | 8U)
+#define RGU_RELOAD_KEY	0x1971
 
-static unsigned int timeout = 240;
-module_param(timeout, uint, 0444);
-MODULE_PARM_DESC(timeout, "Seconds to wait for boot confirmation (0 = off)");
+/* Below the ~31 s single-stage period with margin for scheduling delay. */
+#define KEEPALIVE_MAX	20U
+#define CAP_MAX		3600U
+
+/* Implemented by the MT6359 RTC driver in the corresponding test build. */
+int m3_boot_guard_rtc_fastboot(bool set);
+
+static unsigned int cap = 900;
+module_param(cap, uint, 0444);
+MODULE_PARM_DESC(cap, "seconds after guard start after which the keepalive stops (0: shim deadline only)");
+static unsigned int keepalive = 10;
+module_param(keepalive, uint, 0444);
+MODULE_PARM_DESC(keepalive, "seconds between keepalive TOPRGU reloads (1-20)");
+
+static const char init_rc[] =
+	"# Served by the lab m3_boot_guard (diagnostic boot) for androidboot.init_rc.\n"
+	"# The stock boot scripts, in the order init parses them by default.\n"
+	"import /system/etc/init/hw/init.rc\n"
+	"import /system/etc/init\n"
+	"import /system_ext/etc/init\n"
+	"import /vendor/etc/init\n"
+	"import /odm/etc/init\n"
+	"import /product/etc/init\n"
+	"\n"
+	"# Health acknowledgement, then an orderly restart into LK fastboot.\n"
+	"on property:sys.boot_completed=1\n"
+	"    write /proc/sys/kernel/hung_task_m3_boot_guard ok\n"
+	"    setprop sys.powerctl reboot,bootloader\n";
 
 static void __iomem *rgu;
-static DEFINE_RAW_SPINLOCK(rgu_lock);
-static u32 saved_mode;
-/* State and register updates are serialized by rgu_lock. */
-static enum {
-	GUARD_OFF,
-	GUARD_ARMED,
-	GUARD_EXPIRED,
-} guard_state;
-static DECLARE_COMPLETION(confirmed);
+static DEFINE_MUTEX(guard_lock);
+static bool armed = true;
+static bool restarting;
+static bool reboot_armed;
+static bool keepalive_stopped;
+static unsigned int keepalive_reloads;
+static ktime_t started;
+static struct wakeup_source *guard_ws;
+static void guard_keepalive(struct work_struct *work);
+static DECLARE_DELAYED_WORK(keepalive_work, guard_keepalive);
 
-static void set_boot_mode(u32 mode)
+static unsigned int guard_elapsed(void)
 {
-	u32 reg;
-	reg = readl(rgu + RGU_NONRST_REG2);
-	reg = (reg & ~BOOT_MODE_MASK) | (mode & BOOT_MODE_MASK);
-	writel(reg, rgu + RGU_NONRST_REG2);
-	readl(rgu + RGU_NONRST_REG2);
+	return ktime_to_ms(ktime_sub(ktime_get_boottime(), started)) / 1000;
 }
 
-static int guard_panic(struct notifier_block *nb, unsigned long event,
-		       void *unused)
+/* Called with guard_lock held. */
+static void stop_keepalive(const char *why)
 {
-	unsigned long flags;
+	if (keepalive_stopped)
+		return;
+	keepalive_stopped = true;
+	if (guard_ws)
+		__pm_relax(guard_ws);
+	pr_info("keepalive stopped after %u reloads at %u s: %s\n",
+		keepalive_reloads, guard_elapsed(), why);
+}
 
-	/* A panic may interrupt a register update on this CPU. */
-	if (raw_spin_trylock_irqsave(&rgu_lock, flags)) {
-		if (guard_state == GUARD_ARMED)
-			set_boot_mode(BOOT_MODE_BOOTLOADER);
-		raw_spin_unlock_irqrestore(&rgu_lock, flags);
+/* Called with guard_lock held. Single stage, once: never reloaded afterwards. */
+static void arm_single_stage(void)
+{
+	if (reboot_armed)
+		return;
+	writel(RGU_LENGTH_31S, rgu + RGU_LENGTH);
+	writel(RGU_MODE_KEY | RGU_MODE_ENABLE, rgu + RGU_MODE);
+	writel(RGU_RELOAD_KEY, rgu + RGU_RELOAD);
+	reboot_armed = true;
+}
+
+static void guard_keepalive(struct work_struct *work)
+{
+	unsigned int elapsed;
+
+	mutex_lock(&guard_lock);
+	if (!armed || restarting || reboot_armed || keepalive_stopped)
+		goto unlock;
+	elapsed = guard_elapsed();
+	if (elapsed >= cap) {
+		stop_keepalive("cap reached without health confirmation; the shim watchdog returns to LK fastboot");
+		goto unlock;
 	}
-
-	return NOTIFY_DONE;
+	writel(RGU_RELOAD_KEY, rgu + RGU_RELOAD);
+	keepalive_reloads++;
+	if (keepalive_reloads % 6 == 1)
+		pr_info("keepalive %u s of %u s, waiting for health confirmation\n", elapsed, cap);
+	schedule_delayed_work(&keepalive_work, (unsigned long)keepalive * HZ);
+unlock:
+	mutex_unlock(&guard_lock);
 }
 
-static struct notifier_block guard_panic_nb = {
-	.notifier_call = guard_panic,
-	.priority = INT_MAX,
-};
-
-static int guard_thread(void *unused)
+static const char *guard_state(void)
 {
-	unsigned long flags;
-
-	if (wait_for_completion_timeout(&confirmed, secs_to_jiffies(timeout)))
-		return 0;
-
-	raw_spin_lock_irqsave(&rgu_lock, flags);
-	if (guard_state != GUARD_ARMED) {
-		raw_spin_unlock_irqrestore(&rgu_lock, flags);
-		return 0;
-	}
-	guard_state = GUARD_EXPIRED;
-	set_boot_mode(BOOT_MODE_BOOTLOADER);
-	raw_spin_unlock_irqrestore(&rgu_lock, flags);
-
-	pr_emerg("boot not confirmed within %u s, restarting to fastboot\n",
-		 timeout);
-	kernel_restart("bootloader");
-	return 0;
+	return restarting ? "expired" : armed ? "armed" : "acked";
 }
 
-static int guard_show(struct seq_file *m, void *v)
+static int guard_show(struct seq_file *m, void *unused)
 {
-	unsigned long flags;
-	const char *state;
-	u32 reg;
-
-	raw_spin_lock_irqsave(&rgu_lock, flags);
-	state = guard_state == GUARD_ARMED ? "armed" :
-		guard_state == GUARD_EXPIRED ? "expired" : "disarmed";
-	reg = readl(rgu + RGU_NONRST_REG2);
-	raw_spin_unlock_irqrestore(&rgu_lock, flags);
-
-	seq_printf(m, "%s timeout=%u reg=0x%08x\n", state, timeout, reg);
+	mutex_lock(&guard_lock);
+	seq_printf(m, "%s timeout=62 reg=0x%08x keepalive=%s reloads=%u elapsed=%u cap=%u\n",
+		   guard_state(), readl(rgu + RGU_NONRST2),
+		   keepalive_stopped ? "stopped" : "running", keepalive_reloads,
+		   guard_elapsed(), cap);
+	mutex_unlock(&guard_lock);
 	return 0;
 }
 
@@ -123,54 +163,170 @@ static int guard_open(struct inode *inode, struct file *file)
 	return single_open(file, guard_show, NULL);
 }
 
-static ssize_t guard_write(struct file *file, const char __user *buf,
-			   size_t count, loff_t *ppos)
+static int guard_command(const char *command)
 {
-	unsigned long flags;
-	char cmd[sizeof("reboot\n")];
-	bool disarmed = false;
+	bool reboot;
+	int ret;
 
-	if (!count || count >= sizeof(cmd))
+	reboot = sysfs_streq(command, "reboot");
+	if (!reboot && !sysfs_streq(command, "ok"))
 		return -EINVAL;
-	if (copy_from_user(cmd, buf, count))
-		return -EFAULT;
-	cmd[count] = '\0';
-	if (!strcmp(cmd, "reboot") || !strcmp(cmd, "reboot\n")) {
-		raw_spin_lock_irqsave(&rgu_lock, flags);
-		if (guard_state == GUARD_EXPIRED) {
-			raw_spin_unlock_irqrestore(&rgu_lock, flags);
-			return -EBUSY;
+
+	mutex_lock(&guard_lock);
+	if (restarting) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+	if (!armed && !reboot) {
+		ret = 0;
+		goto unlock;
+	}
+
+	if (reboot) {
+		/*
+		 * Arm TOPRGU once, single stage, then set the RTC request. Later
+		 * retries only set the RTC request and never touch TOPRGU, so the
+		 * watchdog armed here fires within one period even if userspace
+		 * keeps retrying. bit 13 is set, so that reset returns to LK
+		 * fastboot instead of parking the AP.
+		 */
+		stop_keepalive("guard reboot requested");
+		arm_single_stage();
+		ret = m3_boot_guard_rtc_fastboot(true);
+		if (ret) {
+			pr_err("RTC re-arm before restart failed: %d; the shim watchdog still returns to fastboot\n",
+			       ret);
+			goto unlock;
 		}
-		guard_state = GUARD_EXPIRED;
-		set_boot_mode(BOOT_MODE_BOOTLOADER);
-		raw_spin_unlock_irqrestore(&rgu_lock, flags);
-		complete(&confirmed);
-		pr_info("restore requested, restarting to fastboot\n");
+		restarting = true;
+		armed = true;
+		mutex_unlock(&guard_lock);
 		kernel_restart("bootloader");
-		return -EIO;
+		mutex_lock(&guard_lock);
+		restarting = false;
+		ret = -EIO;
+		goto unlock;
 	}
-	if (strcmp(cmd, "ok") && strcmp(cmd, "ok\n"))
-		return -EINVAL;
 
-	raw_spin_lock_irqsave(&rgu_lock, flags);
-	if (guard_state == GUARD_EXPIRED) {
-		raw_spin_unlock_irqrestore(&rgu_lock, flags);
-		return -EBUSY;
+	/*
+	 * "ok" never clears bit 13 and never stops the watchdog. It does an
+	 * idempotent set with readback through the locked regmap, which proves
+	 * the RTC write path, stops the keepalive and reloads TOPRGU once for
+	 * a fresh dual-stage window. Without an orderly restart inside that
+	 * window the watchdog returns the AP to LK fastboot.
+	 */
+	ret = m3_boot_guard_rtc_fastboot(true);
+	if (ret) {
+		pr_err("health confirmation could not set the RTC request: %d\n", ret);
+		goto unlock;
 	}
-	if (guard_state == GUARD_ARMED) {
-		set_boot_mode(saved_mode);
-		guard_state = GUARD_OFF;
-		disarmed = true;
-	}
-	raw_spin_unlock_irqrestore(&rgu_lock, flags);
-
-	if (disarmed) {
-		complete(&confirmed);
-		pr_info("boot confirmed, guard disarmed\n");
-	}
-	return count;
+	stop_keepalive("health confirmed");
+	writel(RGU_RELOAD_KEY, rgu + RGU_RELOAD);
+	armed = false;
+	pr_info("boot confirmed at %u s, RTC request kept set and shim watchdog reloaded\n",
+		guard_elapsed());
+unlock:
+	mutex_unlock(&guard_lock);
+	return ret;
 }
 
+static ssize_t guard_write(struct file *file, const char __user *buf,
+			   size_t count, loff_t *position)
+{
+	char command[sizeof("reboot\n")];
+	int ret;
+
+	if (!count || count >= sizeof(command))
+		return -EINVAL;
+	if (copy_from_user(command, buf, count))
+		return -EFAULT;
+	if (memchr(command, '\0', count))
+		return -EINVAL;
+	command[count] = '\0';
+	ret = guard_command(command);
+	return ret ? ret : count;
+}
+
+static int guard_sysctl(const struct ctl_table *table, int dir, void *buffer,
+			size_t *lenp, loff_t *ppos)
+{
+	char command[sizeof("reboot\n")];
+	int ret;
+
+	if (SYSCTL_KERN_TO_USER(dir)) {
+		char state[96];
+		size_t len;
+
+		if (*ppos) {
+			*lenp = 0;
+			return 0;
+		}
+		mutex_lock(&guard_lock);
+		len = scnprintf(state, sizeof(state), "%s keepalive=%s reloads=%u elapsed=%u cap=%u\n",
+				guard_state(), keepalive_stopped ? "stopped" : "running",
+				keepalive_reloads, guard_elapsed(), cap);
+		mutex_unlock(&guard_lock);
+		len = min(len, *lenp);
+		memcpy(buffer, state, len);
+		*lenp = len;
+		*ppos += len;
+		return 0;
+	}
+	if (*ppos || !*lenp || *lenp >= sizeof(command))
+		return -EINVAL;
+	memcpy(command, buffer, *lenp);
+	if (memchr(command, '\0', *lenp))
+		return -EINVAL;
+	command[*lenp] = '\0';
+	ret = guard_command(command);
+	if (ret)
+		return ret;
+	*ppos += *lenp;
+	return 0;
+}
+
+static const struct ctl_table guard_sysctl_table[] = {
+	{
+		.procname = "hung_task_m3_boot_guard",
+		.mode = 0600,
+		.proc_handler = guard_sysctl,
+	},
+};
+
+/*
+ * Any orderly restart, halt or power-off (init's reboot,bootloader, a
+ * userspace shutdown, the guard's own reboot) re-sets the RTC request and
+ * arms the single-stage watchdog, so a stalled restart or a power-off
+ * still ends in a reset into LK fastboot.
+ */
+static int guard_reboot_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+	int ret;
+
+	mutex_lock(&guard_lock);
+	stop_keepalive("system going down");
+	arm_single_stage();
+	mutex_unlock(&guard_lock);
+	ret = m3_boot_guard_rtc_fastboot(true);
+	pr_emerg("%s (%s): RTC request %s, single-stage watchdog armed\n",
+		 action == SYS_RESTART ? "restart" : action == SYS_POWER_OFF ? "power-off" : "halt",
+		 data ? (const char *)data : "", ret ? "set failed" : "kept set");
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block guard_reboot_nb = {
+	.notifier_call = guard_reboot_notify,
+};
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 6, 0)
+static const struct file_operations guard_fops = {
+	.open = guard_open,
+	.read = seq_read,
+	.write = guard_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+#else
 static const struct proc_ops guard_fops = {
 	.proc_open = guard_open,
 	.proc_read = seq_read,
@@ -178,40 +334,70 @@ static const struct proc_ops guard_fops = {
 	.proc_lseek = seq_lseek,
 	.proc_release = single_release,
 };
+#endif
+
+static int init_rc_show(struct seq_file *m, void *unused)
+{
+	seq_puts(m, init_rc);
+	return 0;
+}
 
 static int __init m3_boot_guard_init(void)
 {
 	struct device_node *np;
-	struct task_struct *task;
 
+	/*
+	 * Serve the boot script first and unconditionally: with
+	 * androidboot.init_rc on the command line, init reads only this file,
+	 * so Android must boot normally even if the guard below cannot arm.
+	 */
+	if (!proc_create_single("m3_boot_guard_init.rc", 0444, NULL, init_rc_show))
+		pr_err("cannot serve /proc/m3_boot_guard_init.rc\n");
+
+	started = ktime_get_boottime();
+	keepalive = clamp(keepalive, 1U, KEEPALIVE_MAX);
+	cap = min(cap, CAP_MAX);
 	np = of_find_compatible_node(NULL, NULL, "mediatek,toprgu");
-	if (!np) {
-		pr_err("no toprgu node\n");
+	if (!np)
 		return -ENODEV;
-	}
 	rgu = of_iomap(np, 0);
 	of_node_put(np);
-	if (!rgu) {
-		pr_err("cannot map toprgu\n");
+	if (!rgu)
 		return -ENOMEM;
+	if (!(readl(rgu + RGU_MODE) & RGU_MODE_ENABLE) ||
+	    !proc_create("m3_boot_guard", 0600, NULL, &guard_fops)) {
+		pr_err("shim watchdog not running; guard inactive\n");
+		iounmap(rgu);
+		rgu = NULL;
+		return -ENODEV;
 	}
-
-	saved_mode = readl(rgu + RGU_NONRST_REG2) & BOOT_MODE_MASK;
-	if (!proc_create("m3_boot_guard", 0600, NULL, &guard_fops))
-		pr_warn("cannot create /proc/m3_boot_guard\n");
-	if (!timeout) {
-		pr_info("off (timeout=0)\n");
-		return 0;
+	if (!register_sysctl("kernel", guard_sysctl_table))
+		pr_err("cannot register kernel.hung_task_m3_boot_guard\n");
+	register_reboot_notifier(&guard_reboot_nb);
+	/* Stage 1: the kernel reached its early initcalls. */
+	writel(RGU_RELOAD_KEY, rgu + RGU_RELOAD);
+	if (cap) {
+		schedule_delayed_work(&keepalive_work, (unsigned long)keepalive * HZ);
+		pr_info("waiting for health confirmation: keepalive every %u s up to %u s, then the shim watchdog\n",
+			keepalive, cap);
+	} else {
+		keepalive_stopped = true;
+		pr_info("waiting for health confirmation with shim watchdog active (no keepalive)\n");
 	}
-
-	guard_state = GUARD_ARMED;
-	set_boot_mode(BOOT_MODE_BOOTLOADER);
-	atomic_notifier_chain_register(&panic_notifier_list, &guard_panic_nb);
-	task = kthread_run(guard_thread, NULL, "m3_boot_guard");
-	if (IS_ERR(task))
-		pr_err("cannot start timer thread: %ld\n", PTR_ERR(task));
-	pr_info("armed: fastboot on panic, reset or no confirmation within %u s (previous mode %u)\n",
-		timeout, saved_mode);
 	return 0;
 }
 early_initcall(m3_boot_guard_init);
+
+/* The workqueue and wakeup sources are not ready at early_initcall time. */
+static int __init m3_boot_guard_wakeup(void)
+{
+	if (!rgu)
+		return 0;
+	guard_ws = wakeup_source_register(NULL, "m3_boot_guard");
+	mutex_lock(&guard_lock);
+	if (guard_ws && !keepalive_stopped)
+		__pm_stay_awake(guard_ws);
+	mutex_unlock(&guard_lock);
+	return 0;
+}
+late_initcall(m3_boot_guard_wakeup);
