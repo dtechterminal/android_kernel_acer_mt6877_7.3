@@ -23,6 +23,12 @@
  * write. The guard also serves /proc/m3_boot_guard_init.rc, a boot script
  * for androidboot.init_rc that imports the stock scripts unchanged and
  * adds the sys.boot_completed acknowledgement.
+ *
+ * Lab bring-up mode (m3_boot_guard.stay=1): a healthy boot stays up. The
+ * served script sends "healthy" at sys.boot_completed=1 or when adbd runs.
+ * "healthy" stops the keepalive, disables TOPRGU, clears bit 13 and retires
+ * the reboot notifier, so the guard no longer acts on that boot. Until then
+ * the cap and the shim watchdog return the AP to LK fastboot as above.
  */
 #define pr_fmt(fmt) "m3_boot_guard: " fmt
 
@@ -65,6 +71,9 @@ MODULE_PARM_DESC(cap, "seconds after guard start after which the keepalive stops
 static unsigned int keepalive = 10;
 module_param(keepalive, uint, 0444);
 MODULE_PARM_DESC(keepalive, "seconds between keepalive TOPRGU reloads (1-20)");
+static bool stay;
+module_param(stay, bool, 0444);
+MODULE_PARM_DESC(stay, "a healthy boot stays up: the script sends \"healthy\", which disarms the guard");
 
 static const char init_rc[] =
 	"# Served by the lab m3_boot_guard (diagnostic boot) for androidboot.init_rc.\n"
@@ -81,12 +90,30 @@ static const char init_rc[] =
 	"    write /proc/sys/kernel/hung_task_m3_boot_guard ok\n"
 	"    setprop sys.powerctl reboot,bootloader\n";
 
+static const char init_rc_stay[] =
+	"# Served by the lab m3_boot_guard (m3_boot_guard.stay=1) for androidboot.init_rc.\n"
+	"# The stock boot scripts, in the order init parses them by default.\n"
+	"import /system/etc/init/hw/init.rc\n"
+	"import /system/etc/init\n"
+	"import /system_ext/etc/init\n"
+	"import /vendor/etc/init\n"
+	"import /odm/etc/init\n"
+	"import /product/etc/init\n"
+	"\n"
+	"# Health: boot completed or adbd running. The guard then stands down.\n"
+	"on property:sys.boot_completed=1\n"
+	"    write /proc/sys/kernel/hung_task_m3_boot_guard healthy\n"
+	"\n"
+	"on property:init.svc.adbd=running\n"
+	"    write /proc/sys/kernel/hung_task_m3_boot_guard healthy\n";
+
 static void __iomem *rgu;
 static DEFINE_MUTEX(guard_lock);
 static bool armed = true;
 static bool restarting;
 static bool reboot_armed;
 static bool keepalive_stopped;
+static bool retired;
 static unsigned int keepalive_reloads;
 static ktime_t started;
 static struct wakeup_source *guard_ws;
@@ -144,7 +171,7 @@ unlock:
 
 static const char *guard_state(void)
 {
-	return restarting ? "expired" : armed ? "armed" : "acked";
+	return retired ? "retired" : restarting ? "expired" : armed ? "armed" : "acked";
 }
 
 static int guard_show(struct seq_file *m, void *unused)
@@ -163,16 +190,51 @@ static int guard_open(struct inode *inode, struct file *file)
 	return single_open(file, guard_show, NULL);
 }
 
+/*
+ * Lab bring-up only (m3_boot_guard.stay=1): the boot is healthy, so stand
+ * down for good. Stop the keepalive, disable TOPRGU and clear the RTC
+ * fastboot request; the reboot notifier then does nothing, so a later
+ * reboot is an ordinary one.
+ */
+static int guard_healthy(void)
+{
+	int ret = 0;
+
+	if (!stay)
+		return -EPERM;
+	mutex_lock(&guard_lock);
+	if (retired || restarting)
+		goto unlock;
+	stop_keepalive("boot healthy, guard standing down");
+	writel(RGU_MODE_KEY | (readl(rgu + RGU_MODE) & 0x00ffffffU & ~RGU_MODE_ENABLE), rgu + RGU_MODE);
+	retired = true;
+	armed = false;
+	mutex_unlock(&guard_lock);
+	ret = m3_boot_guard_rtc_fastboot(false);
+	pr_info("boot healthy at %u s: TOPRGU disabled (mode 0x%08x), RTC request %s\n",
+		guard_elapsed(), readl(rgu + RGU_MODE), ret ? "clear failed" : "cleared");
+	return ret;
+unlock:
+	mutex_unlock(&guard_lock);
+	return ret;
+}
+
 static int guard_command(const char *command)
 {
 	bool reboot;
 	int ret;
 
+	if (sysfs_streq(command, "healthy"))
+		return guard_healthy();
 	reboot = sysfs_streq(command, "reboot");
 	if (!reboot && !sysfs_streq(command, "ok"))
 		return -EINVAL;
 
 	mutex_lock(&guard_lock);
+	if (retired) {
+		ret = 0;
+		goto unlock;
+	}
 	if (restarting) {
 		ret = -EBUSY;
 		goto unlock;
@@ -233,7 +295,7 @@ unlock:
 static ssize_t guard_write(struct file *file, const char __user *buf,
 			   size_t count, loff_t *position)
 {
-	char command[sizeof("reboot\n")];
+	char command[sizeof("healthy\n")];
 	int ret;
 
 	if (!count || count >= sizeof(command))
@@ -250,7 +312,7 @@ static ssize_t guard_write(struct file *file, const char __user *buf,
 static int guard_sysctl(const struct ctl_table *table, int dir, void *buffer,
 			size_t *lenp, loff_t *ppos)
 {
-	char command[sizeof("reboot\n")];
+	char command[sizeof("healthy\n")];
 	int ret;
 
 	if (SYSCTL_KERN_TO_USER(dir)) {
@@ -304,6 +366,10 @@ static int guard_reboot_notify(struct notifier_block *nb, unsigned long action, 
 	int ret;
 
 	mutex_lock(&guard_lock);
+	if (retired) {
+		mutex_unlock(&guard_lock);
+		return NOTIFY_DONE;
+	}
 	stop_keepalive("system going down");
 	arm_single_stage();
 	mutex_unlock(&guard_lock);
@@ -338,7 +404,7 @@ static const struct proc_ops guard_fops = {
 
 static int init_rc_show(struct seq_file *m, void *unused)
 {
-	seq_puts(m, init_rc);
+	seq_puts(m, stay ? init_rc_stay : init_rc);
 	return 0;
 }
 
@@ -376,6 +442,8 @@ static int __init m3_boot_guard_init(void)
 	register_reboot_notifier(&guard_reboot_nb);
 	/* Stage 1: the kernel reached its early initcalls. */
 	writel(RGU_RELOAD_KEY, rgu + RGU_RELOAD);
+	if (stay)
+		pr_info("stay mode: \"healthy\" at sys.boot_completed=1 or adbd running disarms the guard\n");
 	if (cap) {
 		schedule_delayed_work(&keepalive_work, (unsigned long)keepalive * HZ);
 		pr_info("waiting for health confirmation: keepalive every %u s up to %u s, then the shim watchdog\n",
