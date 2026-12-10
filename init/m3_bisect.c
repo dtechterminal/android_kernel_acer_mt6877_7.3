@@ -12,6 +12,7 @@
 #include <linux/psci.h>
 #include <linux/string.h>
 #include <linux/timer.h>
+#include <linux/workqueue.h>
 #include <uapi/linux/psci.h>
 
 /* In .data so the packer finds and patches it in the Image file. */
@@ -93,15 +94,47 @@ void m3_bisect_work_run(bool system_percpu, bool unbound)
 		m3_bisect_check(29);
 }
 
-/* Checkpoints 31 (uevent after /init) and 34 (created) for the "super" partition. */
-void m3_bisect_part(const char *volname, bool uevent)
+/* Checkpoints 47-49: read super's LP geometry magic (byte 4096) the way first-stage init does. */
+#define M3_LP_GEOMETRY_MAGIC	0x616c4467	/* "gDla" */
+static dev_t m3_bisect_super_dev;
+
+static void m3_bisect_super_read(struct work_struct *work)
 {
+	struct file *file;
+	__le32 magic = 0;
+	loff_t pos = 4096;
+	ssize_t n;
+
+	file = bdev_file_open_by_dev(m3_bisect_super_dev, BLK_OPEN_READ, NULL, NULL);
+	if (IS_ERR(file)) {
+		m3_bisect_check(49);
+		return;
+	}
+	n = kernel_read(file, &magic, sizeof(magic), &pos);
+	fput(file);
+	if (n != sizeof(magic))
+		m3_bisect_check(49);
+	else
+		m3_bisect_check(le32_to_cpu(magic) == M3_LP_GEOMETRY_MAGIC ? 47 : 48);
+}
+static DECLARE_WORK(m3_bisect_super_work, m3_bisect_super_read);
+
+/* Checkpoints 31 (uevent after /init) and 34 (created) for the "super" partition. */
+void m3_bisect_part(const char *volname, dev_t dev, bool uevent)
+{
+	unsigned int stop = READ_ONCE(m3_bisect_cfg.stop);
+
 	if (!volname || strcmp(volname, "super"))
 		return;
-	if (!uevent)
+	if (!uevent) {
 		m3_bisect_check(34);
-	else if (READ_ONCE(m3_bisect_after_init))
+		if (stop >= 47 && stop <= 49) {
+			m3_bisect_super_dev = dev;
+			queue_work(system_highpri_wq, &m3_bisect_super_work);
+		}
+	} else if (READ_ONCE(m3_bisect_after_init)) {
 		m3_bisect_check(31);
+	}
 }
 
 /* Checkpoint 32: a filesystem on a device-mapper block device was mounted. */

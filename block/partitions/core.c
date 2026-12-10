@@ -259,7 +259,7 @@ static int part_uevent(const struct device *dev, struct kobj_uevent_env *env)
 	add_uevent_var(env, "PARTN=%u", bdev_partno(part));
 	if (part->bd_meta_info && part->bd_meta_info->volname[0]) {
 		add_uevent_var(env, "PARTNAME=%s", part->bd_meta_info->volname);
-		m3_bisect_part((const char *)part->bd_meta_info->volname, true);
+		m3_bisect_part((const char *)part->bd_meta_info->volname, part->bd_dev, true);
 	}
 	if (part->bd_meta_info && part->bd_meta_info->uuid[0])
 		add_uevent_var(env, "PARTUUID=%s", part->bd_meta_info->uuid);
@@ -371,7 +371,7 @@ static struct block_device *add_partition(struct gendisk *disk, int partno,
 	if (err)
 		goto out_put;
 	if (bdev->bd_meta_info)
-		m3_bisect_part((const char *)bdev->bd_meta_info->volname, false);
+		m3_bisect_part((const char *)bdev->bd_meta_info->volname, bdev->bd_dev, false);
 
 	err = -ENOMEM;
 	bdev->bd_holder_dir = kobject_create_and_add("holders", &pdev->kobj);

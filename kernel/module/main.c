@@ -7,6 +7,7 @@
 
 #define INCLUDE_VERMAGIC
 
+#include <linux/m3_bisect.h>
 #include <linux/export.h>
 #include <linux/extable.h>
 #include <linux/moduleloader.h>
@@ -3159,6 +3160,7 @@ static noinline int do_init_module(struct module *mod)
 	/* Start the module */
 	if (mod->init != NULL)
 		ret = do_one_initcall(mod->init);
+	m3_bisect_check(41);
 	if (ret < 0) {
 		/*
 		 * -EEXIST is reserved by [f]init_module() to signal to userspace that
@@ -3482,6 +3484,7 @@ static int load_module(struct load_info *info, const char __user *uargs,
 	long err = 0;
 	char *args = NULL, *after_dashes;
 
+	m3_bisect_check(40);
 	/*
 	 * Do the signature check (if any) first. All that
 	 * the signature check needs is info->len, it does

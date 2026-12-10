@@ -37,6 +37,14 @@
  *  37  reboot(2) called with valid magic (e.g. first-stage init's fatal reboot)
  *  38  kernel_restart: device shutdown done, about to call machine_restart
  *  39  guard keepalive's delayed-work timer fired
+ * Fourth set (modules, init's exit, panic, and the kernel's own read of super):
+ *  40  first load_module (finit_module/init_module) entered
+ *  41  first module's init function returned
+ *  45  init (pid 1) exited: just before "Attempted to kill init" panic
+ *  46  panic() entered (any panic)
+ *  47  kernel read of super at byte 4096: LP geometry magic "gDla" present
+ *  48  kernel read of super at byte 4096: magic absent
+ *  49  kernel read of super failed (open or read error)
  * Checkpoint 0 (shim entry) is a shim build option, not a kernel one.
  */
 #ifndef _LINUX_M3_BISECT_H
@@ -63,7 +71,7 @@ void m3_bisect_exec(const char *filename);
 void m3_bisect_watch_dwork(const void *dwork, unsigned int checkpoint);
 void m3_bisect_dwork_fired(const void *dwork);
 void m3_bisect_work_run(bool system_percpu, bool unbound);
-void m3_bisect_part(const char *volname, bool uevent);
+void m3_bisect_part(const char *volname, dev_t dev, bool uevent);
 void m3_bisect_mounted(struct super_block *sb);
 #else
 static inline void m3_bisect_check(unsigned int checkpoint) { }
@@ -72,7 +80,7 @@ static inline void m3_bisect_exec(const char *filename) { }
 static inline void m3_bisect_watch_dwork(const void *dwork, unsigned int checkpoint) { }
 static inline void m3_bisect_dwork_fired(const void *dwork) { }
 static inline void m3_bisect_work_run(bool system_percpu, bool unbound) { }
-static inline void m3_bisect_part(const char *volname, bool uevent) { }
+static inline void m3_bisect_part(const char *volname, dev_t dev, bool uevent) { }
 static inline void m3_bisect_mounted(struct super_block *sb) { }
 #endif
 #endif /* __ASSEMBLY__ */
