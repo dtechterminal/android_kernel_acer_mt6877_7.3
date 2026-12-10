@@ -15,9 +15,25 @@
  *
  * Content: the kernel log (syslog prefix and timestamp per line), including everything
  * Android init writes to /dev/kmsg, pulled every second into memory and written every
- * M3_RING_PERIOD seconds, synchronously from the reboot notifier, and once more
- * M3_RING_PERIOD after the m3_boot_guard acknowledgement (sys.boot_completed), after
- * which it stops.
+ * m3_diag_ring.fast_period seconds (2) until m3_diag_ring.fast_until seconds of uptime
+ * (300), then every M3_RING_PERIOD seconds, synchronously from the reboot notifier, and
+ * once more M3_RING_PERIOD after the m3_boot_guard acknowledgement (sys.boot_completed),
+ * after which it stops. A hardware reset therefore loses at most the last fast_period
+ * seconds of the early boot.
+ *
+ * State lines (also in the kernel log, prefix "m3_diag:"), read-only:
+ *  - every write: TOPRGU MODE/LENGTH/STATUS/NONRST/NONRST2 and the guard's keepalive
+ *    reload count, so a stalled keepalive is visible before the watchdog fires;
+ *  - when it changes and every 10 s: bind and runtime-PM state of the MTU3, xHCI, T-PHY,
+ *    MT6360 TCPC and extcon nodes, their child devices, and the MTU3 role switch role;
+ *  - every 10 s up to 120 s: devices on the deferred-probe list with their reasons;
+ *  - once, as each source becomes available ("m3_diag: boot ..."), which path booted:
+ *    TOPRGU 0x00-0x9c (status and latches), MT6359 0x000-0x01e (PONSTS/POFFSTS) and
+ *    0x140-0x15e (TOP_RST_*) and the RTC block 0x580-0x5c2 except the read-to-clear
+ *    RTC_IRQ_STA, through the PMIC wrapper's regmap, every non-display /chosen property
+ *    LK left, and the SSUSB IPPC block, read only while MTU3 is bound and runtime-active.
+ * The ring runs on its own high-priority workqueue, so a wedged system_wq (which also
+ * carries the guard keepalive) does not stop it.
  *
  * Never overwrites a filesystem: before every write it reads the partition's ext2/3/4
  * superblock and skips the write if blocks_count * block_size reaches the ring region.
@@ -34,14 +50,24 @@
 #include <linux/init.h>
 #include <linux/kmsg_dump.h>
 #include <linux/mm.h>
+#include <linux/moduleparam.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/of_address.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
+#include <linux/regmap.h>
 #include <linux/reboot.h>
 #include <linux/string.h>
 #include <linux/timekeeping.h>
 #include <linux/unaligned.h>
+#include <linux/usb/role.h>
 #include <linux/utsname.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
+
+#include "../base/base.h"	/* device_private: deferred-probe list and reason */
 
 #define M3_RING_REGION		(16U << 20)
 #define M3_RING_SLOTS		4U
@@ -78,6 +104,15 @@ struct m3_ring_header {
 
 static_assert(sizeof(struct m3_ring_header) <= M3_RING_HEADER);
 
+static unsigned int fast_period = 2;
+module_param(fast_period, uint, 0444);
+MODULE_PARM_DESC(fast_period, "seconds between writes before fast_until (1-15)");
+static unsigned int fast_until = 300;
+module_param(fast_until, uint, 0444);
+MODULE_PARM_DESC(fast_until, "uptime in seconds after which writes are every 15 s");
+
+unsigned int m3_boot_guard_reloads(bool *running);
+
 static DEFINE_MUTEX(ring_lock);
 static char *buf;		/* data accumulated this boot */
 static size_t len, cap = M3_RING_BUF;
@@ -87,8 +122,11 @@ static bool have_seq, located, stopped, acked, skip_logged;
 static u32 flags, boot, seq, slot, slots, slot_bytes;
 static dev_t devt;
 static u64 region_offset;
-static unsigned int ticks;
-static char *line;
+static unsigned int ticks, last_write, last_usb, last_defer;
+static char *line, *state, *usb_prev;
+static void __iomem *rgu;
+static struct workqueue_struct *ring_wq;
+static bool rgu_dumped, pmic_dumped, chosen_dumped, ippc_dumped;
 static void ring_tick(struct work_struct *work);
 static DECLARE_DELAYED_WORK(ring_work, ring_tick);
 
@@ -303,23 +341,326 @@ out:
 	bdev_fput(f);
 }
 
+#define STATE_BYTES	1024
+
+/* State lines carry their own "m3_diag: " prefix, without pr_fmt's. */
+#define diag(fmt, ...)	printk(KERN_INFO "m3_diag: " fmt, ##__VA_ARGS__)
+
+static const char *const rpm_names[] = { "active", "resuming", "suspended", "suspending" };
+
+/* Append "name[driver,rpm,deferred]" for dev; called with ring_lock held. */
+static size_t describe(char *p, size_t n, struct device *dev)
+{
+	const char *drv = dev->driver ? dev->driver->name : "-";
+	unsigned int rpm = dev->power.runtime_status;
+
+	return scnprintf(p, n, "%s[%s,%s%s]", dev_name(dev), drv,
+			 rpm < ARRAY_SIZE(rpm_names) ? rpm_names[rpm] : "?",
+			 dev->p && !list_empty(&dev->p->deferred_probe) ? ",deferred" : "");
+}
+
+struct child_ctx {
+	char *p;
+	size_t n, used;
+	int depth;
+};
+
+static int child(struct device *dev, void *data)
+{
+	struct child_ctx *c = data;
+
+	c->used += scnprintf(c->p + c->used, c->n - c->used, " ");
+	c->used += describe(c->p + c->used, c->n - c->used, dev);
+	if (c->depth < 2) {
+		c->depth++;
+		c->used += scnprintf(c->p + c->used, c->n - c->used, " {");
+		device_for_each_child(dev, c, child);
+		c->used += scnprintf(c->p + c->used, c->n - c->used, " }");
+		c->depth--;
+	}
+	return 0;
+}
+
+static const char *const usb_compat[] = {
+	"mediatek,mtu3", "mediatek,mtk-xhci", "mediatek,generic-tphy-v2",
+	"mediatek,mt6360-tcpc", "mediatek,extcon-usb",
+};
+
+/* Called with ring_lock held. Prints the USB state when it changes, or when forced. */
+static void usb_state(bool force)
+{
+	struct device_node *np;
+	struct platform_device *pdev;
+	struct child_ctx c = { .p = state, .n = STATE_BYTES };
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(usb_compat); i++) {
+		np = of_find_compatible_node(NULL, NULL, usb_compat[i]);
+		if (!np) {
+			c.used += scnprintf(state + c.used, c.n - c.used, " %s:no-node;", usb_compat[i]);
+			continue;
+		}
+		pdev = of_find_device_by_node(np);
+		if (!pdev) {
+			c.used += scnprintf(state + c.used, c.n - c.used, " %pOFn:no-device;", np);
+		} else {
+			c.used += scnprintf(state + c.used, c.n - c.used, " ");
+			c.used += describe(state + c.used, c.n - c.used, &pdev->dev);
+			if (i == 0) {
+				struct usb_role_switch *sw =
+					usb_role_switch_find_by_fwnode(of_fwnode_handle(np));
+
+				c.used += scnprintf(state + c.used, c.n - c.used, " role=%s",
+						    IS_ERR_OR_NULL(sw) ? "no-switch" :
+						    usb_role_string(usb_role_switch_get_role(sw)));
+				if (!IS_ERR_OR_NULL(sw))
+					usb_role_switch_put(sw);
+			}
+			c.depth = 1;
+			c.used += scnprintf(state + c.used, c.n - c.used, " {");
+			device_for_each_child(&pdev->dev, &c, child);
+			c.used += scnprintf(state + c.used, c.n - c.used, " };");
+			put_device(&pdev->dev);
+		}
+		of_node_put(np);
+	}
+	if (!force && !strcmp(state, usb_prev))
+		return;
+	strscpy(usb_prev, state, STATE_BYTES);
+	diag("usb%s\n", state);
+}
+
+static int deferred(struct device *dev, void *data)
+{
+	unsigned int *count = data;
+	const char *why;
+
+	if (!dev->p || list_empty(&dev->p->deferred_probe))
+		return 0;
+	(*count)++;
+	if (!device_trylock(dev)) {
+		diag("deferred %s: (probing now)\n", dev_name(dev));
+		return 0;
+	}
+	why = dev->p->deferred_probe_reason;
+	diag("deferred %s: %s", dev_name(dev), why ? why : "(no reason)\n");
+	device_unlock(dev);
+	return 0;
+}
+
+/* Called with ring_lock held. */
+static void defer_state(void)
+{
+	unsigned int count = 0;
+
+	bus_for_each_dev(&platform_bus_type, NULL, &count, deferred);
+	diag("%u platform devices on the deferred-probe list\n", count);
+}
+
+/* "m3_diag: boot <what> <offset>: <8 words>" lines. */
+static void dump_words(const char *what, unsigned int base, const u32 *v, unsigned int n,
+		       unsigned int stride, const char *fmt8)
+{
+	unsigned int i, j;
+
+	for (i = 0; i < n; i += 8) {
+		size_t used = scnprintf(state, STATE_BYTES, "m3_diag: boot %s %03x:", what,
+					base + i * stride);
+
+		for (j = i; j < min(n, i + 8); j++)
+			used += scnprintf(state + used, STATE_BYTES - used, fmt8, v[j]);
+		printk(KERN_INFO "%s\n", state);
+	}
+}
+
+static void boot_rgu(void)
+{
+	u32 v[40];
+	unsigned int i;
+
+	if (rgu_dumped || !rgu)
+		return;
+	for (i = 0; i < ARRAY_SIZE(v); i++)
+		v[i] = readl(rgu + i * 4);
+	dump_words("rgu", 0, v, ARRAY_SIZE(v), 4, " %08x");
+	rgu_dumped = true;
+}
+
+static void pmic_range(struct regmap *map, const char *what, unsigned int from, unsigned int to)
+{
+	u32 v[40];
+	unsigned int a, n = 0;
+
+	for (a = from; a <= to && n < ARRAY_SIZE(v); a += 2, n++) {
+		if (a == 0x58a)		/* RTC_IRQ_STA: read-to-clear */
+			v[n] = 0xdead;
+		else if (regmap_read(map, a, &v[n]))
+			v[n] = 0xbad0;
+	}
+	dump_words(what, from, v, n, 2, " %04x");
+}
+
+static void boot_pmic(unsigned int now)
+{
+	struct device_node *np;
+	struct platform_device *pdev = NULL;
+	struct regmap *map = NULL;
+
+	if (pmic_dumped)
+		return;
+	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6359");
+	if (np) {
+		pdev = of_find_device_by_node(np);
+		of_node_put(np);
+	}
+	if (pdev && pdev->dev.parent)
+		map = dev_get_regmap(pdev->dev.parent, NULL);
+	if (map && pdev->dev.driver) {
+		pmic_range(map, "pmic", 0x000, 0x01e);
+		pmic_range(map, "pmic", 0x140, 0x15e);
+		pmic_range(map, "rtc", 0x580, 0x5c2);
+		pmic_dumped = true;
+	} else if (now >= 120) {
+		diag("boot pmic: %s\n", !pdev ? "no mt6359 device" :
+			!map ? "no pwrap regmap" : "mt6359 not bound");
+		pmic_dumped = true;
+	}
+	if (pdev)
+		put_device(&pdev->dev);
+}
+
+static void boot_chosen(void)
+{
+	struct device_node *np = of_find_node_by_path("/chosen");
+	struct property *pp;
+
+	if (chosen_dumped)
+		return;
+	chosen_dumped = true;
+	if (!np) {
+		diag("boot chosen: none\n");
+		return;
+	}
+	for_each_property_of_node(np, pp) {
+		const u8 *b = pp->value;
+		bool text = pp->length > 1 && !b[pp->length - 1];
+		size_t used;
+		int i;
+
+		if (strstarts(pp->name, "atag,videolfb") || !strcmp(pp->name, "bootargs") ||
+		    strstarts(pp->name, "linux,"))
+			continue;
+		for (i = 0; text && i < pp->length - 1; i++)
+			if (b[i] && (b[i] < 0x20 || b[i] > 0x7e))
+				text = false;
+		used = scnprintf(state, STATE_BYTES, "m3_diag: boot chosen %s (%d):", pp->name, pp->length);
+		if (text)
+			used += scnprintf(state + used, STATE_BYTES - used, " \"%.*s\"",
+					  min(pp->length, 200) - 1, (const char *)b);
+		else
+			for (i = 0; i < min(pp->length, 96); i++)
+				used += scnprintf(state + used, STATE_BYTES - used, "%s%02x",
+						  i % 4 ? "" : " ", b[i]);
+		printk(KERN_INFO "%s%s\n", state, pp->length > 96 && !text ? " ..." : "");
+	}
+	of_node_put(np);
+}
+
+static void boot_ippc(void)
+{
+	struct device_node *np;
+	struct platform_device *pdev;
+	void __iomem *ippc;
+	u32 v[64];
+	unsigned int i;
+	int idx;
+
+	if (ippc_dumped)
+		return;
+	np = of_find_compatible_node(NULL, NULL, "mediatek,mtu3");
+	if (!np) {
+		ippc_dumped = true;
+		return;
+	}
+	pdev = of_find_device_by_node(np);
+	idx = of_property_match_string(np, "reg-names", "ippc");
+	if (pdev && pdev->dev.driver && idx >= 0 && pm_runtime_get_if_active(&pdev->dev) > 0) {
+		ippc = of_iomap(np, idx);
+		if (ippc) {
+			for (i = 0; i < ARRAY_SIZE(v); i++)
+				v[i] = readl(ippc + i * 4);
+			iounmap(ippc);
+			dump_words("ippc", 0, v, ARRAY_SIZE(v), 4, " %08x");
+			ippc_dumped = true;
+		}
+		pm_runtime_put(&pdev->dev);
+	}
+	if (pdev)
+		put_device(&pdev->dev);
+	of_node_put(np);
+}
+
+/* Called with ring_lock held, before every write. */
+static void rgu_state(u64 now_ms)
+{
+	unsigned int reloads;
+	bool running = false;
+
+	reloads = m3_boot_guard_reloads(&running);
+	if (!rgu) {
+		diag("t=%llu.%03llu cpus=%u guard_reloads=%u%s rgu=unmapped\n",
+			now_ms / 1000, now_ms % 1000, num_online_cpus(), reloads,
+			running ? "" : " (keepalive not running)");
+		return;
+	}
+	diag("t=%llu.%03llu cpus=%u guard_reloads=%u%s rgu mode=%08x len=%08x sta=%08x nonrst=%08x nonrst2=%08x\n",
+		now_ms / 1000, now_ms % 1000, num_online_cpus(), reloads,
+		running ? "" : " (keepalive not running)",
+		readl(rgu + 0x00), readl(rgu + 0x04), readl(rgu + 0x0c),
+		readl(rgu + 0x20), readl(rgu + 0x24));
+}
+
 static void ring_tick(struct work_struct *work)
 {
-	bool last;
+	u64 now_ms = ktime_get_boottime_ns() / NSEC_PER_MSEC;
+	unsigned int now = now_ms / 1000;
+	unsigned int period = now < fast_until ? fast_period : M3_RING_PERIOD;
+	bool last, due;
 
 	mutex_lock(&ring_lock);
-	pull();
 	ticks++;
 	last = acked && ticks >= M3_RING_PERIOD;
-	if (ticks % M3_RING_PERIOD == 0 || last)
+	due = last || now - last_write >= period;
+	if (!stopped) {
+		if (now - last_usb >= 10 || !last_usb) {
+			usb_state(true);
+			last_usb = now;
+		} else if (due) {
+			usb_state(false);
+		}
+		if (now <= 120 && (now - last_defer >= 10 || !last_defer)) {
+			defer_state();
+			last_defer = now;
+		}
+		boot_rgu();
+		boot_chosen();
+		boot_pmic(now);
+		boot_ippc();
+		if (due)
+			rgu_state(now_ms);
+	}
+	pull();
+	if (due) {
 		flush_ring(last ? "boot-completed+15s" : "periodic", last ? F_ACKED : 0);
+		last_write = now;
+	}
 	if (last) {
 		stopped = true;
 		pr_info("stopped after the post-acknowledgement write\n");
 	}
 	mutex_unlock(&ring_lock);
 	if (!last)
-		schedule_delayed_work(&ring_work, HZ);
+		queue_delayed_work(ring_wq, &ring_work, HZ);
 }
 
 /* Called by m3_boot_guard on "ok" (sys.boot_completed=1): one more write, then stop. */
@@ -358,20 +699,35 @@ static struct notifier_block ring_reboot_nb = {
 
 static int __init m3_diag_ring_init(void)
 {
+	struct device_node *np;
+
+	fast_period = clamp(fast_period, 1U, M3_RING_PERIOD);
 	buf = vmalloc(M3_RING_BUF + M3_RING_HEADER);
 	line = kmalloc(1024, GFP_KERNEL);
-	if (!buf || !line) {
+	state = kzalloc(STATE_BYTES, GFP_KERNEL);
+	usb_prev = kzalloc(STATE_BYTES, GFP_KERNEL);
+	ring_wq = alloc_workqueue("m3_diag_ring", WQ_UNBOUND | WQ_HIGHPRI | WQ_MEM_RECLAIM, 1);
+	if (!buf || !line || !state || !usb_prev || !ring_wq) {
 		vfree(buf);
 		kfree(line);
+		kfree(state);
+		kfree(usb_prev);
+		if (ring_wq)
+			destroy_workqueue(ring_wq);
 		return -ENOMEM;
+	}
+	np = of_find_compatible_node(NULL, NULL, "mediatek,toprgu");
+	if (np) {
+		rgu = of_iomap(np, 0);	/* read-only use */
+		of_node_put(np);
 	}
 	register_reboot_notifier(&ring_reboot_nb);
 	mutex_lock(&ring_lock);
 	pull();
 	mutex_unlock(&ring_lock);
-	schedule_delayed_work(&ring_work, HZ);
-	pr_info("collecting the kernel log for the %s partition ring every %u s\n",
-		M3_RING_PART, M3_RING_PERIOD);
+	queue_delayed_work(ring_wq, &ring_work, HZ);
+	pr_info("collecting the kernel log for the %s partition ring every %u s until %u s, then every %u s\n",
+		M3_RING_PART, fast_period, fast_until, M3_RING_PERIOD);
 	return 0;
 }
 late_initcall(m3_diag_ring_init);

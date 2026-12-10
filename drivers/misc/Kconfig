@@ -637,7 +637,9 @@ config M3_DIAG_RING
 	help
 	  Lab-only (diagnostic boot image C). Writes the kernel log, including
 	  Android init's kmsg output, to a raw ring at the end of the GPT
-	  partition named "metadata" with direct bios, every 15 s, at every
+	  partition named "metadata" with direct bios, every 2 s for the first
+	  300 s of uptime and every 15 s after, with TOPRGU, guard keepalive,
+	  USB role/UDC and deferred-probe state lines, at every
 	  restart and once more after the guard acknowledgement. It never
 	  writes while an ext2/3/4 filesystem extends into the ring. Never
 	  enable this in a release image.

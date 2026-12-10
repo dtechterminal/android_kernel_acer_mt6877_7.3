@@ -174,6 +174,16 @@ unlock:
 	mutex_unlock(&guard_lock);
 }
 
+#ifdef CONFIG_M3_DIAG_RING
+/* Read-only state for the diag ring's periodic watchdog line. Changes nothing. */
+unsigned int m3_boot_guard_reloads(bool *running);
+unsigned int m3_boot_guard_reloads(bool *running)
+{
+	*running = rgu && armed && !restarting && !reboot_armed && !READ_ONCE(keepalive_stopped);
+	return READ_ONCE(keepalive_reloads);
+}
+#endif
+
 static const char *guard_state(void)
 {
 	return retired ? "retired" : restarting ? "expired" : armed ? "armed" : "acked";
