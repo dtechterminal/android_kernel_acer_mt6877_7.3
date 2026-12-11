@@ -5,15 +5,16 @@
  * From the first kernel modeset until the shell takes over, the panel shows
  * the DTT boot screen: the mark, eight stage icons along a progress bar and
  * one caption under it. It continues LK's splash without a visible jump: the
- * first frame is LK's frame (logo.img entry 0: the ring alone, the
- * bootloader icon running, the bar at the bootloader value, "Starting
- * bootloader"). Then the bootloader icon turns done and the kernel icon
- * running, the D, T and T fly into the ring, the mark pulses and "DTT OS"
- * rises. The kernel owns 0..40 % of the bar; the shell continues from
+ * first frame is LK's frame (logo.img entry 0: no logo, the bootloader
+ * icon running, the bar at the bootloader value, "Starting bootloader").
+ * Then the ring fades in (logo frames 1..12, 0.4 s) while the bootloader
+ * icon turns done and the kernel icon running, the D, T and T fly into the
+ * ring, the mark pulses and "DTT OS" rises. The kernel owns 0..40 % of the
+ * bar; the shell continues from
  * /sys/kernel/dtt_boot/{progress,caption,anim_frame,icons}.
  *
  * The contract with the shell is dtt-os bootlogo/CONTRACTS.md (bootanim
- * round). Every pixel comes from two strips the shell renders at build
+ * round 2, re/dtt-bootanim2). Every pixel comes from two strips the shell renders at build
  * time with its own renderer, embedded unchanged:
  *  - drm_dtt_boot_anim.h (DTTANIM1): the logo area's frames at 30 fps (each
  *    a landscape rectangle of 8-bit indices through a 256-entry XRGB LUT,
@@ -901,9 +902,10 @@ static int dtt_boot_setup(struct dtt_boot *db)
 	mutex_unlock(&client->modeset_mutex);
 
 	/*
-	 * The first scanned-out frame is LK's: the ring, the bootloader
-	 * running, the bar at LK's value, "Starting bootloader". The
-	 * animation starts from it at the first tick.
+	 * The first scanned-out frame is LK's: no logo (strip frame 0 is
+	 * empty), the bootloader running, the bar at LK's value, "Starting
+	 * bootloader". The animation (the ring's fade-in first) starts from
+	 * it at the first tick.
 	 */
 	dtt_boot_draw_full(db);
 	ret = drm_client_modeset_commit(client);
