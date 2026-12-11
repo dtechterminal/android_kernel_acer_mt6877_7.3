@@ -18,6 +18,7 @@
 
 #include <linux/m3_trace.h>
 #include <linux/debugfs.h>
+#include <linux/dtt_boot_progress.h>
 #include <linux/device.h>
 #include <linux/delay.h>
 #include <linux/dma-map-ops.h>
@@ -468,6 +469,7 @@ static void driver_bound(struct device *dev)
 	 */
 	driver_deferred_probe_del(dev);
 	driver_deferred_probe_trigger();
+	dtt_boot_progress_bound(dev->driver->name);
 
 	bus_notify(dev, BUS_NOTIFY_BOUND_DRIVER);
 	kobject_uevent(&dev->kobj, KOBJ_BIND);

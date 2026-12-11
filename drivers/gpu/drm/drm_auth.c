@@ -28,6 +28,7 @@
  * OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include <linux/dtt_boot_progress.h>
 #include <linux/export.h>
 #include <linux/slab.h>
 
@@ -157,6 +158,7 @@ static void drm_set_master(struct drm_device *dev, struct drm_file *fpriv,
 		dev->driver->master_set(dev, fpriv, new_master);
 
 	fpriv->was_master = true;
+	dtt_boot_progress_master_set(dev);
 }
 
 static int drm_new_set_master(struct drm_device *dev, struct drm_file *fpriv)
@@ -283,6 +285,7 @@ static void drm_drop_master(struct drm_device *dev,
 	if (dev->driver->master_drop)
 		dev->driver->master_drop(dev, fpriv);
 	drm_master_put(&dev->master);
+	dtt_boot_progress_master_drop(dev);
 }
 
 int drm_dropmaster_ioctl(struct drm_device *dev, void *data,
