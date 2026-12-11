@@ -125,17 +125,52 @@ static int mt6877_mipi_tx_init(struct mtk_mipi_tx *mipi_tx)
 	return 0;
 }
 
-static void mt6877_mipi_tx_restore_impedance(struct phy *phy)
+static const unsigned int mt6877_sw_ctl_en[] = {
+	MIPITX_D0_SW_CTL_EN, MIPITX_D1_SW_CTL_EN, MIPITX_D2_SW_CTL_EN,
+	MIPITX_D3_SW_CTL_EN, MIPITX_CK_SW_CTL_EN,
+};
+
+/*
+ * DSI_SW_CTL_EN = 1 puts a lane under software control: its pads no longer
+ * follow the DSI engine. The PLL prepare from off sets it on every lane (the
+ * vendor sequence), so power-on must hand the lanes back to the engine, as
+ * the MT8183/MT8196 power_on_signal does. Without it the engine "sends" the
+ * panel init and the video stream into lanes that never toggle (round 5y:
+ * white screen after every blank, TE gone). LK clears it, so the first
+ * power-on after boot (PLL found running) only worked because nothing had
+ * set it yet.
+ */
+static void mt6877_mipi_tx_enable_signal(struct phy *phy)
 {
 	struct mtk_mipi_tx *mipi_tx = phy_get_drvdata(phy);
 	const struct mt6877_mipitx *priv = mipi_tx->priv;
-	unsigned int lane, reg;
+	void __iomem *base = mipi_tx->regs;
+	unsigned int lane, reg, sw = 0;
 
 	for (lane = 0; lane < MT6877_MIPITX_LANES; lane++)
 		for (reg = 0; reg < ARRAY_SIZE(mt6877_impedance_offsets); reg++)
 			writel(priv->impedance[lane][reg],
-			       mipi_tx->regs + lane * MT6877_MIPITX_LANE_STEP +
+			       base + lane * MT6877_MIPITX_LANE_STEP +
 			       mt6877_impedance_offsets[reg]);
+	for (lane = 0; lane < ARRAY_SIZE(mt6877_sw_ctl_en); lane++) {
+		sw |= (readl(base + mt6877_sw_ctl_en[lane]) & DSI_SW_CTL_EN) << lane;
+		mtk_phy_clear_bits(base + mt6877_sw_ctl_en[lane], DSI_SW_CTL_EN);
+	}
+	dev_info(mipi_tx->dev,
+		 "D-PHY power on: lanes to the DSI engine (sw_ctl was %02x), pll con1 %08x lane_con %08x\n",
+		 sw, readl(base + MIPITX_PLL_CON1), readl(base + MIPITX_LANE_CON));
+}
+
+/* The reverse, before the PLL goes off: lanes back under software control. */
+static void mt6877_mipi_tx_disable_signal(struct phy *phy)
+{
+	struct mtk_mipi_tx *mipi_tx = phy_get_drvdata(phy);
+	void __iomem *base = mipi_tx->regs;
+	unsigned int lane;
+
+	for (lane = 0; lane < ARRAY_SIZE(mt6877_sw_ctl_en); lane++)
+		mtk_phy_set_bits(base + mt6877_sw_ctl_en[lane], DSI_SW_CTL_EN);
+	dev_info(mipi_tx->dev, "D-PHY power off: lanes to software control, PLL off\n");
 }
 
 static int mt6877_mipi_tx_pll_determine_rate(struct clk_hw *hw,
@@ -161,8 +196,12 @@ static int mt6877_mipi_tx_pll_prepare(struct clk_hw *hw)
 	u32 pcw, ctrl;
 
 	if (!parent || clk_hw_get_rate(parent) != MT6877_MIPITX_REF_HZ ||
-	    rate < MT6877_MIPITX_MIN_HZ || rate > MT6877_MIPITX_MAX_HZ)
+	    rate < MT6877_MIPITX_MIN_HZ || rate > MT6877_MIPITX_MAX_HZ) {
+		((struct mt6877_mipitx *)mipi_tx->priv)->prepare_ret = -EINVAL;
+		dev_err(mipi_tx->dev, "MIPI TX PLL prepare at %lu Hz: -EINVAL (parent %lu Hz)\n",
+			rate, parent ? clk_hw_get_rate(parent) : 0);
 		return -EINVAL;
+	}
 
 	if (rate >= 1000000000)
 		posdiv = 1;
@@ -215,6 +254,7 @@ static int mt6877_mipi_tx_pll_prepare(struct clk_hw *hw)
 	usleep_range(500, 600);
 	writel(0x3fff0080, base + MIPITX_LANE_CON);
 
+	/* Lanes stay switched off until enable_signal hands them to the engine. */
 	mtk_phy_set_bits(base + MIPITX_D0_SW_CTL_EN, DSI_SW_CTL_EN);
 	mtk_phy_set_bits(base + MIPITX_D1_SW_CTL_EN, DSI_SW_CTL_EN);
 	mtk_phy_set_bits(base + MIPITX_D2_SW_CTL_EN, DSI_SW_CTL_EN);
@@ -230,7 +270,9 @@ static int mt6877_mipi_tx_pll_prepare(struct clk_hw *hw)
 	mtk_phy_set_bits(base + MIPITX_PLL_CON1, RG_DSI_PLL_EN);
 	usleep_range(50, 100);
 	mtk_phy_set_bits(base + MIPITX_SW_CTRL_CON4, BIT(0));
-
+	dev_info(mipi_tx->dev, "MIPI TX PLL prepared from off at %lu Hz (pcw %08x posdiv %u): 0\n",
+		 mt6877_mipi_tx_hw_rate(readl(base + MIPITX_PLL_CON0),
+					readl(base + MIPITX_PLL_CON1)), pcw, posdiv);
 	return 0;
 }
 
@@ -245,6 +287,7 @@ static void mt6877_mipi_tx_pll_unprepare(struct clk_hw *hw)
 	mtk_phy_clear_bits(base + MIPITX_PLL_PWR, AD_DSI_PLL_SDM_PWR_ON);
 	writel(0x3fff0180, base + MIPITX_LANE_CON);
 	writel(0x3fff0100, base + MIPITX_LANE_CON);
+	dev_info(mipi_tx->dev, "MIPI TX PLL unprepared (off, pads tied low)\n");
 }
 
 static const struct clk_ops mt6877_mipi_tx_pll_ops = {
@@ -258,5 +301,6 @@ static const struct clk_ops mt6877_mipi_tx_pll_ops = {
 const struct mtk_mipitx_data mt6877_mipitx_data = {
 	.init = mt6877_mipi_tx_init,
 	.mipi_tx_clk_ops = &mt6877_mipi_tx_pll_ops,
-	.mipi_tx_enable_signal = mt6877_mipi_tx_restore_impedance,
+	.mipi_tx_enable_signal = mt6877_mipi_tx_enable_signal,
+	.mipi_tx_disable_signal = mt6877_mipi_tx_disable_signal,
 };

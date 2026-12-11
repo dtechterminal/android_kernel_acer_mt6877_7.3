@@ -717,7 +717,7 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 	ret = mipi_dsi_pixel_format_to_bpp(dsi->format);
 	if (ret < 0) {
 		dev_err(dev, "Unknown MIPI DSI format %d\n", dsi->format);
-		return ret;
+		goto err_refcount;
 	}
 	bit_per_pixel = ret;
 
@@ -731,6 +731,7 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 	}
 
 	ret = phy_power_on(dsi->phy);
+	dev_info(dev, "DSI power on: D-PHY power on %d (data rate %u)\n", ret, dsi->data_rate);
 	if (ret) {
 		dev_err(dev, "MIPI D-PHY power on failed: %d (data rate %u)\n", ret,
 			dsi->data_rate);
@@ -761,6 +762,7 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 	mtk_dsi_config_vdo_timing(dsi);
 	mtk_dsi_set_interrupt_enable(dsi);
 
+	dev_info(dev, "DSI power on: 0\n");
 	return 0;
 err_disable_engine_clk:
 	clk_disable_unprepare(dsi->engine_clk);
@@ -768,11 +770,14 @@ err_phy_power_off:
 	phy_power_off(dsi->phy);
 err_refcount:
 	dsi->refcount--;
+	dev_err(dev, "DSI power on: %d\n", ret);
 	return ret;
 }
 
 static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
 {
+	int ret;
+
 	if (WARN_ON(dsi->refcount == 0))
 		return;
 
@@ -800,7 +805,8 @@ static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
 	clk_disable_unprepare(dsi->engine_clk);
 	clk_disable_unprepare(dsi->digital_clk);
 
-	phy_power_off(dsi->phy);
+	ret = phy_power_off(dsi->phy);
+	dev_info(dsi->host.dev, "DSI power off: D-PHY power off %d\n", ret);
 
 	dsi->lanes_ready = false;
 }

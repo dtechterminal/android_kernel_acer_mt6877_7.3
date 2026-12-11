@@ -55,14 +55,19 @@ struct st7785m_command {
  * C6 7f, drifting between boots) against the host's video frames and
  * tore; with DM=01 its scan follows the host frame by frame (r5x1: TE
  * period moved to exactly the host period).
+ *
+ * The init tables run in command mode before the video stream starts, so
+ * they keep stock DM=00 (the panel has a timing source while it wakes and
+ * turns the display on); enable() switches to DM=01 once video runs.
  */
+#define ST7785M_RAMCTRL_STOCK	0x10
 #define ST7785M_RAMCTRL_RGB	0x11
 #define GENERIC(...) ST7785M_CMD(true, __VA_ARGS__)
 
 static const struct st7785m_command st7785m_low_id[] = {
 	DCS(MIPI_DCS_SET_ADDRESS_MODE, 0x00, 0x00),
 	DCS(MIPI_DCS_SET_PIXEL_FORMAT, 0x00, 0x66),
-	GENERIC(0xb0, 0x00, ST7785M_RAMCTRL_RGB),
+	GENERIC(0xb0, 0x00, ST7785M_RAMCTRL_STOCK),
 	GENERIC(0xb2, 0x00, 0x0c, 0x00, 0x0c, 0x00, 0x00,
 		0x00, 0x33, 0x00, 0x33),
 	GENERIC(0xb7, 0x00, 0x61),
@@ -86,7 +91,7 @@ static const struct st7785m_command st7785m_low_id[] = {
 };
 
 static const struct st7785m_command st7785m_high_id[] = {
-	GENERIC(0xb0, 0x00, ST7785M_RAMCTRL_RGB),
+	GENERIC(0xb0, 0x00, ST7785M_RAMCTRL_STOCK),
 	GENERIC(0xb2, 0x00, 0x0c, 0x00, 0x0c, 0x00, 0x00,
 		0x00, 0x33, 0x00, 0x33),
 	DCS(MIPI_DCS_SET_TEAR_ON, 0x00, 0x00),
@@ -183,7 +188,7 @@ static bool st7785m_bootloader_left_on(struct gpio_desc *reset)
 	return drawn && gpiod_get_value_cansleep(reset) == 0;
 }
 
-static int st7785m_prepare(struct drm_panel *panel)
+static int st7785m_do_prepare(struct drm_panel *panel)
 {
 	static const u8 wake[] = { MIPI_DCS_EXIT_SLEEP_MODE, 0 };
 	struct st7785m_panel *ctx = to_st7785m(panel);
@@ -258,7 +263,7 @@ reset_on_gpio_error:
 	return ret;
 }
 
-static int st7785m_unprepare(struct drm_panel *panel)
+static int st7785m_do_unprepare(struct drm_panel *panel)
 {
 	struct st7785m_panel *ctx = to_st7785m(panel);
 	struct device *dev = &ctx->dsi->dev;
@@ -288,20 +293,48 @@ static int st7785m_unprepare(struct drm_panel *panel)
 	return ret;
 }
 
+static int st7785m_prepare(struct drm_panel *panel)
+{
+	struct st7785m_panel *ctx = to_st7785m(panel);
+	bool adopt = ctx->handover;
+	int ret;
+
+	ret = st7785m_do_prepare(panel);
+	dev_info(panel->dev, "st7785m: prepare (%s): %d\n",
+		 adopt ? "adopt LK panel" : "reset and full init", ret);
+	return ret;
+}
+
+static int st7785m_unprepare(struct drm_panel *panel)
+{
+	int ret = st7785m_do_unprepare(panel);
+
+	dev_info(panel->dev, "st7785m: unprepare (sleep in, reset held): %d\n", ret);
+	return ret;
+}
+
+static int st7785m_disable(struct drm_panel *panel)
+{
+	dev_info(panel->dev, "st7785m: disable: 0\n");
+	return 0;
+}
+
 static int st7785m_enable(struct drm_panel *panel)
 {
 	static const u8 ramctrl[] = { 0xb0, 0x00, ST7785M_RAMCTRL_RGB };
 	struct st7785m_panel *ctx = to_st7785m(panel);
 	ssize_t ret;
 
-	if (!panel->prepared)
+	if (!panel->prepared) {
+		dev_err(panel->dev, "st7785m: enable: -EIO (not prepared)\n");
 		return -EIO;
+	}
 
 	msleep(100);
 	/*
-	 * Video mode runs by now. Send DM=01 here as well as in the tables so
-	 * an adopted panel (LK's init, DM=00) follows the host too; mtk_dsi
-	 * sends it between two video frames.
+	 * Video mode runs by now, so the panel has a timing source: switch
+	 * it from stock DM=00 (tables and LK's init) to DM=01 here, on every
+	 * enable; mtk_dsi sends it between two video frames.
 	 */
 	ret = mipi_dsi_generic_write(ctx->dsi, ramctrl, sizeof(ramctrl));
 	if (ret < 0)
@@ -310,6 +343,7 @@ static int st7785m_enable(struct drm_panel *panel)
 	else
 		dev_info(panel->dev, "st7785m: RAMCTRL b0 %02x, scan follows the host\n",
 			 ST7785M_RAMCTRL_RGB);
+	dev_info(panel->dev, "st7785m: enable: 0 (RAMCTRL %zd)\n", ret < 0 ? ret : 0);
 	return 0;
 }
 
@@ -633,6 +667,7 @@ static const struct drm_panel_funcs st7785m_panel_funcs = {
 	.prepare = st7785m_prepare,
 	.unprepare = st7785m_unprepare,
 	.enable = st7785m_enable,
+	.disable = st7785m_disable,
 	.get_modes = st7785m_get_modes,
 };
 
