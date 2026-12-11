@@ -155,8 +155,7 @@ struct ft6426 {
 	bool gesture_irq_wake;
 	bool powered;
 	bool probe_logged;
-	bool split_read;
-	unsigned int lab_irqs;
+	unsigned int irq_count;
 	bool suspended;
 	bool display_off;
 	bool device_asleep;
@@ -229,75 +228,80 @@ void tpd_switch_normal_mode(void)
 }
 EXPORT_SYMBOL(tpd_switch_normal_mode);
 
-/* Lab: register write, STOP, then a separate read (no repeated start). */
-static int ft6426_read_split(struct i2c_client *client, u8 reg, u8 *data,
-			     u16 length)
-{
-	int ret = i2c_master_send(client, &reg, 1);
+/*
+ * Lab-only bring-up lines ("m3_touch: ..."): the chip-ID wait, one combined
+ * write+read test at the first probe and the first few touch IRQs.
+ */
+#define ft6426_lab_info(ts, fmt, ...)					\
+	do {								\
+		if (IS_ENABLED(CONFIG_M3_LAB_TOUCH_LOG))		\
+			dev_info((ts)->dev, "m3_touch: " fmt, ##__VA_ARGS__); \
+	} while (0)
 
-	if (ret != 1)
-		return ret < 0 ? ret : -EIO;
-	ret = i2c_master_recv(client, data, length);
+#define FT6426_LAB_LOG_IRQS		5
+
+/*
+ * On MT6877 a combined write+read (repeated start) returned the wrong chip
+ * ID, while a register write, STOP and a separate read was correct. Reads use
+ * the split form unless touch_wrrd is set.
+ */
+static bool touch_wrrd;
+module_param(touch_wrrd, bool, 0644);
+MODULE_PARM_DESC(touch_wrrd, "read registers with one combined write+read (repeated start)");
+
+/*
+ * Fallback: read the touch frame one register per transfer. Before the
+ * MT6877 I2C clock divider fix, multi-byte reads returned repeated bytes.
+ */
+static bool touch_byte_mode;
+module_param(touch_byte_mode, bool, 0644);
+MODULE_PARM_DESC(touch_byte_mode, "read the touch frame one byte per transfer (fallback)");
+
+/* Register write, STOP, then a separate read; no other transfer in between. */
+static int ft6426_read_split(struct i2c_adapter *adap, u16 addr, u8 reg,
+			     u8 *data, u16 length)
+{
+	struct i2c_msg write = { .addr = addr, .len = 1, .buf = &reg };
+	struct i2c_msg read = {
+		.addr = addr, .flags = I2C_M_RD, .len = length, .buf = data,
+	};
+	int ret;
+
+	i2c_lock_bus(adap, I2C_LOCK_SEGMENT);
+	ret = __i2c_transfer(adap, &write, 1);
+	if (ret == 1)
+		ret = __i2c_transfer(adap, &read, 1);
+	i2c_unlock_bus(adap, I2C_LOCK_SEGMENT);
 	if (ret < 0)
 		return ret;
-	return ret == length ? 0 : -EIO;
+	return ret == 1 ? 0 : -EIO;
+}
+
+/* Register write and read with a repeated start. */
+static int ft6426_read_wrrd(struct i2c_adapter *adap, u16 addr, u8 reg,
+			    u8 *data, u16 length)
+{
+	struct i2c_msg messages[] = {
+		{ .addr = addr, .len = 1, .buf = &reg },
+		{ .addr = addr, .flags = I2C_M_RD, .len = length, .buf = data },
+	};
+	int ret = i2c_transfer(adap, messages, ARRAY_SIZE(messages));
+
+	if (ret < 0)
+		return ret;
+	return ret == ARRAY_SIZE(messages) ? 0 : -EIO;
 }
 
 static int ft6426_read(struct ft6426 *ts, u8 reg, u8 *data, u16 length)
 {
 	struct i2c_client *client = ts->bus_client;
-	struct i2c_msg messages[] = {
-		{ .addr = client->addr, .len = 1, .buf = &reg },
-		{ .addr = client->addr, .flags = I2C_M_RD,
-		  .len = length, .buf = data },
-	};
-	int ret;
 
-	if (ts->split_read)
-		return ft6426_read_split(client, reg, data, length);
-	ret = i2c_transfer(client->adapter, messages, ARRAY_SIZE(messages));
-	if (ret < 0)
-		return ret;
-
-	return ret == ARRAY_SIZE(messages) ? 0 : -EIO;
+	if (READ_ONCE(touch_wrrd))
+		return ft6426_read_wrrd(client->adapter, client->addr, reg,
+					data, length);
+	return ft6426_read_split(client->adapter, client->addr, reg, data,
+				 length);
 }
-
-/*
- * Lab (MT6877): only I2C messages of up to 8 bytes (FIFO path) are known to
- * return real data; longer ones go through APDMA. Read touch registers in
- * chunks of at most touch_chunk bytes, each with its own register address
- * (0x01..0x08 holds the header and point 1, 0x09.. point 2). 0 = one read.
- */
-static unsigned int touch_chunk = 8;
-module_param(touch_chunk, uint, 0644);
-MODULE_PARM_DESC(touch_chunk, "lab: max bytes per touch register read, 0 = no chunking");
-
-static int ft6426_read_chunked(struct ft6426 *ts, u8 reg, u8 *data, u16 length)
-{
-	unsigned int chunk = READ_ONCE(touch_chunk);
-	u16 done, n;
-	int ret;
-
-	if (!chunk || length <= chunk)
-		return ft6426_read(ts, reg, data, length);
-	for (done = 0; done < length; done += n) {
-		n = min_t(u16, chunk, length - done);
-		ret = ft6426_read(ts, reg + done, data + done, n);
-		if (ret)
-			return ret;
-	}
-	return 0;
-}
-
-/*
- * Lab (MT6877, r5p): every multi-byte read (FIFO or APDMA) returns bytes
- * repeated 2x/3x, while 1-byte split reads are correct. With touch_byte_mode
- * (default) read the touch frame one register per transfer: write reg, STOP,
- * read 1 byte.
- */
-static bool touch_byte_mode = true;
-module_param(touch_byte_mode, bool, 0644);
-MODULE_PARM_DESC(touch_byte_mode, "lab: read touch frame one byte per transfer (default on)");
 
 static int ft6426_read_bytes(struct ft6426 *ts, u8 reg, u8 *data, u16 length)
 {
@@ -305,7 +309,7 @@ static int ft6426_read_bytes(struct ft6426 *ts, u8 reg, u8 *data, u16 length)
 	int ret;
 
 	for (i = 0; i < length; i++) {
-		ret = ft6426_read_split(ts->bus_client, reg + i, data + i, 1);
+		ret = ft6426_read(ts, reg + i, data + i, 1);
 		if (ret)
 			return ret;
 	}
@@ -321,91 +325,76 @@ static int ft6426_read_touch(struct ft6426 *ts, u8 *data, u16 length)
 	if (READ_ONCE(touch_byte_mode))
 		ret = ft6426_read_bytes(ts, FT6426_REG_TOUCH_DATA, data, length);
 	else
-		ret = ft6426_read_chunked(ts, FT6426_REG_TOUCH_DATA, data,
-					  length);
+		ret = ft6426_read(ts, FT6426_REG_TOUCH_DATA, data, length);
 	if (!ret)
 		memcpy(ts->touch_point, data,
 		       min_t(size_t, length, sizeof(ts->touch_point)));
 	return ret;
 }
 
-/*
- * Lab: stock probe polls 0xa3/0x9f every 200 ms for up to 1 s after the 200 ms
- * reset delay, then switches an I2C-HID image to standard mode (EB AA 09) and
- * reads again. Every attempt is logged with its I2C result and ID bytes.
- */
-static int ft6426_raw_read(struct i2c_client *bus, u16 addr, u8 reg, u8 *val)
-{
-	struct i2c_msg messages[] = {
-		{ .addr = addr, .len = 1, .buf = &reg },
-		{ .addr = addr, .flags = I2C_M_RD, .len = 1, .buf = val },
-	};
-	int ret = i2c_transfer(bus->adapter, messages, ARRAY_SIZE(messages));
-
-	if (ret < 0)
-		return ret;
-	return ret == ARRAY_SIZE(messages) ? 0 : -EIO;
-}
-
-static int ft6426_try_id(struct ft6426 *ts, const char *what, int attempt)
+static int ft6426_read_id(struct ft6426 *ts, const char *what, int attempt)
 {
 	u8 high = 0xee, low = 0xee;
-	int ret, ret_low = -EINVAL;
+	int ret;
 
 	ret = ft6426_read(ts, FT6426_REG_CHIP_ID_HIGH, &high, 1);
-	if (!ret) {
-		ret_low = ft6426_read(ts, FT6426_REG_CHIP_ID_LOW, &low, 1);
-		ret = ret_low;
-	}
+	if (!ret)
+		ret = ft6426_read(ts, FT6426_REG_CHIP_ID_LOW, &low, 1);
 	if (!ts->probe_logged)
-		dev_info(ts->dev, "m3_touch: %s %d @%#x a3 ret %d id %02x 9f ret %d id %02x\n",
-			 what, attempt, ts->bus_client->addr, ret, high, ret_low,
-			 low);
-	if (!ret && ((high << 8) | low) == FT6426_CHIP_ID)
-		return 0;
-
-	/* Same two reads with a STOP between the register write and read. */
-	high = 0xee;
-	low = 0xee;
-	ret = ft6426_read_split(ts->bus_client, FT6426_REG_CHIP_ID_HIGH,
-				&high, 1);
-	ret_low = -EINVAL;
-	if (!ret) {
-		ret_low = ft6426_read_split(ts->bus_client,
-					    FT6426_REG_CHIP_ID_LOW, &low, 1);
-		ret = ret_low;
-	}
-	if (!ts->probe_logged)
-		dev_info(ts->dev, "m3_touch: %s %d @%#x split a3 ret %d id %02x 9f ret %d id %02x\n",
-			 what, attempt, ts->bus_client->addr, ret, high,
-			 ret_low, low);
-	if (!ret && ((high << 8) | low) == FT6426_CHIP_ID) {
-		dev_info(ts->dev, "m3_touch: combined write+read wrong, split reads from now on\n");
-		ts->split_read = true;
-		return 0;
-	}
-	return ret ?: -ENODEV;
+		ft6426_lab_info(ts, "%s %d @%#x ret %d id %02x %02x\n", what,
+				attempt, ts->bus_client->addr, ret, high, low);
+	if (ret)
+		return ret;
+	return ((high << 8) | low) == FT6426_CHIP_ID ? 0 : -ENODEV;
 }
 
-static void ft6426_log_state(struct ft6426 *ts)
+/* Lab: one chip-ID read as combined write+read, to see whether WRRD works. */
+static void ft6426_lab_test_wrrd(struct ft6426 *ts)
 {
+	struct i2c_client *client = ts->bus_client;
+	u8 high = 0xee, low = 0xee;
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_M3_LAB_TOUCH_LOG))
+		return;
+	ret = ft6426_read_wrrd(client->adapter, client->addr,
+			       FT6426_REG_CHIP_ID_HIGH, &high, 1);
+	if (!ret)
+		ret = ft6426_read_wrrd(client->adapter, client->addr,
+				       FT6426_REG_CHIP_ID_LOW, &low, 1);
+	ft6426_lab_info(ts, "wrrd test ret %d id %02x %02x (%s; reads use %s)\n",
+			ret, high, low,
+			!ret && ((high << 8) | low) == FT6426_CHIP_ID ?
+			"right" : "wrong",
+			READ_ONCE(touch_wrrd) ? "wrrd" : "split");
+}
+
+static void ft6426_lab_log_state(struct ft6426 *ts)
+{
+	struct i2c_client *client = ts->bus_client;
 	u8 val = 0xee;
 	int ret;
 
-	dev_info(ts->dev, "m3_touch: supply enabled %d uV %d reset raw %d\n",
-		 regulator_is_enabled(ts->supply),
-		 regulator_get_voltage(ts->supply),
-		 gpiod_get_raw_value_cansleep(ts->reset));
-	ret = ft6426_raw_read(ts->bus_client, FT6426_M3_DT_ADDR,
-			      FT6426_REG_CHIP_ID_HIGH, &val);
-	dev_info(ts->dev, "m3_touch: @0x5d a3 ret %d val %02x\n", ret, val);
+	if (!IS_ENABLED(CONFIG_M3_LAB_TOUCH_LOG))
+		return;
+	ft6426_lab_info(ts, "supply enabled %d uV %d reset raw %d\n",
+			regulator_is_enabled(ts->supply),
+			regulator_get_voltage(ts->supply),
+			gpiod_get_raw_value_cansleep(ts->reset));
+	ret = ft6426_read_split(client->adapter, FT6426_M3_DT_ADDR,
+				FT6426_REG_CHIP_ID_HIGH, &val, 1);
+	ft6426_lab_info(ts, "@0x5d a3 ret %d val %02x\n", ret, val);
 	val = 0xee;
-	ret = ft6426_raw_read(ts->bus_client, ts->bus_client->addr,
-			      FT6426_REG_FIRMWARE_VERSION, &val);
-	dev_info(ts->dev, "m3_touch: @%#x a6 ret %d val %02x\n",
-		 ts->bus_client->addr, ret, val);
+	ret = ft6426_read(ts, FT6426_REG_FIRMWARE_VERSION, &val, 1);
+	ft6426_lab_info(ts, "@%#x a6 ret %d val %02x\n", client->addr, ret,
+			val);
 }
 
+/*
+ * As stock: poll the chip ID every 200 ms for up to 1 s after the 200 ms
+ * reset delay, then switch an I2C-HID image to standard mode (EB AA 09) and
+ * read again.
+ */
 static int ft6426_wait_ready(struct ft6426 *ts)
 {
 	u8 hid[3] = { 0xeb, 0xaa, 0x09 };
@@ -420,7 +409,7 @@ static int ft6426_wait_ready(struct ft6426 *ts)
 	int attempt, ret;
 
 	for (attempt = 0; attempt < 5; attempt++) {
-		ret = ft6426_try_id(ts, "id", attempt);
+		ret = ft6426_read_id(ts, "id", attempt);
 		if (!ret)
 			goto ready;
 		if (attempt < 4)
@@ -431,25 +420,26 @@ static int ft6426_wait_ready(struct ft6426 *ts)
 	msleep(10);
 	if (ret == 1)
 		ret = i2c_transfer(ts->bus_client->adapter, &read, 1);
-	dev_info(ts->dev, "m3_touch: hid2std ret %d back %02x %02x %02x\n",
-		 ret, back[0], back[1], back[2]);
+	ft6426_lab_info(ts, "hid2std ret %d back %02x %02x %02x\n", ret,
+			back[0], back[1], back[2]);
 	for (attempt = 0; attempt < 3; attempt++) {
-		ret = ft6426_try_id(ts, "hid-id", attempt);
+		ret = ft6426_read_id(ts, "hid-id", attempt);
 		if (!ret)
 			goto ready;
 		msleep(200);
 	}
 	if (!ts->probe_logged)
-		ft6426_log_state(ts);
+		ft6426_lab_log_state(ts);
 	ts->probe_logged = true;
-	dev_err(ts->dev, "m3_touch: no FT6426 at %#x: %d\n",
-		ts->bus_client->addr, ret);
+	dev_err(ts->dev, "no FT6426 at %#x: %d\n", ts->bus_client->addr, ret);
 	return ret;
 
 ready:
-	if (!ts->probe_logged)
-		dev_info(ts->dev, "m3_touch: FT6426 ready at %#x\n",
-			 ts->bus_client->addr);
+	if (!ts->probe_logged) {
+		ft6426_lab_info(ts, "FT6426 ready at %#x\n",
+				ts->bus_client->addr);
+		ft6426_lab_test_wrrd(ts);
+	}
 	ts->probe_logged = true;
 	return 0;
 }
@@ -615,64 +605,32 @@ static void fts_prc_func(struct work_struct *work)
 	mutex_unlock(&ts->power_lock);
 }
 
-/* Lab: the first 40 IRQs after boot, then 1 in 20. */
-static bool ft6426_lab_log(unsigned int n)
-{
-	return n <= 40 || !(n % 20);
-}
-
 static void ft6426_lab_log_touch(struct ft6426 *ts, unsigned int n,
 				 const u8 *frame, int ret, int count,
-				 const struct ft6426_contact *contacts,
-				 bool was_active)
+				 const struct ft6426_contact *contacts)
 {
 	char rep[3 * 16 * FT6426_MAX_CONTACTS + 16] = "";
 	int i, len = 0;
 
-	if (count < 0)
-		scnprintf(rep, sizeof(rep), "none (decode %d%s)", count,
-			  was_active ? ", release" : "");
-	else if (!count)
-		scnprintf(rep, sizeof(rep), "%s",
-			  was_active ? "release+sync" : "none (idle)");
+	if (!IS_ENABLED(CONFIG_M3_LAB_TOUCH_LOG) || n > FT6426_LAB_LOG_IRQS)
+		return;
 	for (i = 0; i < count; i++)
-		len += scnprintf(rep + len, sizeof(rep) - len, "%s%u,%u,%u",
-				 i ? " " : "", contacts[i].x, contacts[i].y,
-				 contacts[i].id);
-	dev_info(ts->dev,
-		 "m3_touch: irq %u raw %*ph ret %d points %d reported %s%s\n",
-		 n, FT6426_FRAME_SIZE, frame, ret, count, rep,
-		 count > 0 ? " sync" : "");
+		len += scnprintf(rep + len, sizeof(rep) - len, " %u,%u,%u",
+				 contacts[i].x, contacts[i].y, contacts[i].id);
+	ft6426_lab_info(ts, "irq %u raw %*ph ret %d points %d%s\n", n,
+			FT6426_FRAME_SIZE, frame, ret, count, rep);
 }
 
 static void ft6426_report_touch(struct ft6426 *ts, unsigned int n)
 {
 	struct ft6426_contact contacts[FT6426_MAX_CONTACTS];
 	u8 frame[FT6426_FRAME_SIZE];
-	bool lab = ft6426_lab_log(n);
-	bool was_active = ts->touch_active;
 	int i, count, ret, log_level;
 
 	memset(frame, 0xee, sizeof(frame));
 	ret = ft6426_read_touch(ts, frame, sizeof(frame));
 	count = ret ?: ft6426_decode(frame, contacts);
-	if (lab)
-		ft6426_lab_log_touch(ts, n, frame, ret, count, contacts,
-				     was_active);
-	if (n <= 20 && (READ_ONCE(touch_byte_mode) || READ_ONCE(touch_chunk))) {
-		/*
-		 * Same frame as one 15-byte read (APDMA path), for comparison
-		 * with the byte-mode frame (i2c_mt65xx.lab_i2c0_khz may change
-		 * the bus timing).
-		 */
-		u8 one[FT6426_FRAME_SIZE];
-		int ret1;
-
-		memset(one, 0xee, sizeof(one));
-		ret1 = ft6426_read(ts, FT6426_REG_TOUCH_DATA, one, sizeof(one));
-		dev_info(ts->dev, "m3_touch: irq %u multi-read raw %*ph ret %d split %d\n",
-			 n, FT6426_FRAME_SIZE, one, ret1, ts->split_read);
-	}
+	ft6426_lab_log_touch(ts, n, frame, ret, count, contacts);
 	if (count < 0) {
 		dev_dbg_ratelimited(&ts->input->dev, "invalid touch frame: %d\n",
 				    count);
@@ -715,12 +673,12 @@ static irqreturn_t fts_irq_handler(int irq, void *data)
 	int ret;
 
 	mutex_lock(&ts->report_lock);
-	n = ++ts->lab_irqs;
+	n = ++ts->irq_count;
 	if (ts->gesture_active) {
-		if (ft6426_lab_log(n))
-			dev_info(ts->dev, "m3_touch: irq %u gesture path (enabled %d suspended %d), no touch report\n",
-				 n, READ_ONCE(ts->gesture_enabled),
-				 ts->suspended);
+		if (n <= FT6426_LAB_LOG_IRQS)
+			ft6426_lab_info(ts, "irq %u gesture path (enabled %d suspended %d)\n",
+					n, READ_ONCE(ts->gesture_enabled),
+					ts->suspended);
 		if (!READ_ONCE(ts->gesture_enabled))
 			goto out;
 		ret = fts_gesture_readdata(ts);
