@@ -156,6 +156,7 @@ struct ft6426 {
 	bool powered;
 	bool probe_logged;
 	bool split_read;
+	unsigned int lab_irqs;
 	bool suspended;
 	bool display_off;
 	bool device_asleep;
@@ -261,13 +262,40 @@ static int ft6426_read(struct ft6426 *ts, u8 reg, u8 *data, u16 length)
 	return ret == ARRAY_SIZE(messages) ? 0 : -EIO;
 }
 
+/*
+ * Lab (MT6877): only I2C messages of up to 8 bytes (FIFO path) are known to
+ * return real data; longer ones go through APDMA. Read touch registers in
+ * chunks of at most touch_chunk bytes, each with its own register address
+ * (0x01..0x08 holds the header and point 1, 0x09.. point 2). 0 = one read.
+ */
+static unsigned int touch_chunk = 8;
+module_param(touch_chunk, uint, 0644);
+MODULE_PARM_DESC(touch_chunk, "lab: max bytes per touch register read, 0 = no chunking");
+
+static int ft6426_read_chunked(struct ft6426 *ts, u8 reg, u8 *data, u16 length)
+{
+	unsigned int chunk = READ_ONCE(touch_chunk);
+	u16 done, n;
+	int ret;
+
+	if (!chunk || length <= chunk)
+		return ft6426_read(ts, reg, data, length);
+	for (done = 0; done < length; done += n) {
+		n = min_t(u16, chunk, length - done);
+		ret = ft6426_read(ts, reg + done, data + done, n);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
 /* The caller holds report_lock while updating the factory snapshot. */
 static int ft6426_read_touch(struct ft6426 *ts, u8 *data, u16 length)
 {
 	int ret;
 
 	memset(ts->touch_point, 0xff, sizeof(ts->touch_point));
-	ret = ft6426_read(ts, FT6426_REG_TOUCH_DATA, data, length);
+	ret = ft6426_read_chunked(ts, FT6426_REG_TOUCH_DATA, data, length);
 	if (!ret)
 		memcpy(ts->touch_point, data,
 		       min_t(size_t, length, sizeof(ts->touch_point)));
@@ -560,14 +588,60 @@ static void fts_prc_func(struct work_struct *work)
 	mutex_unlock(&ts->power_lock);
 }
 
-static void ft6426_report_touch(struct ft6426 *ts)
+/* Lab: the first 40 IRQs after boot, then 1 in 20. */
+static bool ft6426_lab_log(unsigned int n)
+{
+	return n <= 40 || !(n % 20);
+}
+
+static void ft6426_lab_log_touch(struct ft6426 *ts, unsigned int n,
+				 const u8 *frame, int ret, int count,
+				 const struct ft6426_contact *contacts,
+				 bool was_active)
+{
+	char rep[3 * 16 * FT6426_MAX_CONTACTS + 16] = "";
+	int i, len = 0;
+
+	if (count < 0)
+		scnprintf(rep, sizeof(rep), "none (decode %d%s)", count,
+			  was_active ? ", release" : "");
+	else if (!count)
+		scnprintf(rep, sizeof(rep), "%s",
+			  was_active ? "release+sync" : "none (idle)");
+	for (i = 0; i < count; i++)
+		len += scnprintf(rep + len, sizeof(rep) - len, "%s%u,%u,%u",
+				 i ? " " : "", contacts[i].x, contacts[i].y,
+				 contacts[i].id);
+	dev_info(ts->dev,
+		 "m3_touch: irq %u raw %*ph ret %d points %d reported %s%s\n",
+		 n, FT6426_FRAME_SIZE, frame, ret, count, rep,
+		 count > 0 ? " sync" : "");
+}
+
+static void ft6426_report_touch(struct ft6426 *ts, unsigned int n)
 {
 	struct ft6426_contact contacts[FT6426_MAX_CONTACTS];
 	u8 frame[FT6426_FRAME_SIZE];
+	bool lab = ft6426_lab_log(n);
+	bool was_active = ts->touch_active;
 	int i, count, ret, log_level;
 
+	memset(frame, 0xee, sizeof(frame));
 	ret = ft6426_read_touch(ts, frame, sizeof(frame));
 	count = ret ?: ft6426_decode(frame, contacts);
+	if (lab)
+		ft6426_lab_log_touch(ts, n, frame, ret, count, contacts,
+				     was_active);
+	if (lab && n <= 5 && READ_ONCE(touch_chunk)) {
+		/* Same frame as one 15-byte read (APDMA path), for comparison. */
+		u8 one[FT6426_FRAME_SIZE];
+		int ret1;
+
+		memset(one, 0xee, sizeof(one));
+		ret1 = ft6426_read(ts, FT6426_REG_TOUCH_DATA, one, sizeof(one));
+		dev_info(ts->dev, "m3_touch: irq %u single-read raw %*ph ret %d split %d\n",
+			 n, FT6426_FRAME_SIZE, one, ret1, ts->split_read);
+	}
 	if (count < 0) {
 		dev_dbg_ratelimited(&ts->input->dev, "invalid touch frame: %d\n",
 				    count);
@@ -606,10 +680,16 @@ static void ft6426_report_touch(struct ft6426 *ts)
 static irqreturn_t fts_irq_handler(int irq, void *data)
 {
 	struct ft6426 *ts = data;
+	unsigned int n;
 	int ret;
 
 	mutex_lock(&ts->report_lock);
+	n = ++ts->lab_irqs;
 	if (ts->gesture_active) {
+		if (ft6426_lab_log(n))
+			dev_info(ts->dev, "m3_touch: irq %u gesture path (enabled %d suspended %d), no touch report\n",
+				 n, READ_ONCE(ts->gesture_enabled),
+				 ts->suspended);
 		if (!READ_ONCE(ts->gesture_enabled))
 			goto out;
 		ret = fts_gesture_readdata(ts);
@@ -621,7 +701,7 @@ static irqreturn_t fts_irq_handler(int irq, void *data)
 
 	WRITE_ONCE(ts->last_irq, jiffies);
 	fts_prc_queue_work(ts);
-	ft6426_report_touch(ts);
+	ft6426_report_touch(ts, n);
 out:
 	mutex_unlock(&ts->report_lock);
 	return IRQ_HANDLED;
