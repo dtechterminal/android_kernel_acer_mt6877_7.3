@@ -49,6 +49,13 @@
  *    hooks (include/linux/m3_trace.h) right after probe>, uevent>, firmware and module>
  *    lines, so a whole-system freeze leaves the step it began on disk. The hooks only
  *    try the ring lock and skip the write when it is busy.
+ *  - m3_diag_ring.sync_gap_ms (default 100, 0644): batch those writes. A hook writes
+ *    synchronously only when sync_gap_ms have passed since the last sync write; other
+ *    triggers in the window queue one delayed write at the end of it on the ring's own
+ *    workqueue. The ring then costs at most 1000/sync_gap_ms eMMC flush+FUA writes a
+ *    second (r5n: ~410/s at ~1.4 ms each, ~5 s of boot). A freeze can now lose up to
+ *    sync_gap_ms of lines, or everything after the last write if the workqueue is wedged
+ *    too. sync_gap_ms=0 restores one synchronous write per trigger.
  *
  * C3f: m3_diag_ring.crumb=1 leaves a time-of-death breadcrumb outside DRAM. Every 100 ms a
  * pinned hrtimer on each CPU writes TOPRGU NONRST_REG (+0x20), which survives the
@@ -148,6 +155,9 @@ MODULE_PARM_DESC(trace, "log synthetic uevents, probes, firmware requests and mo
 /* Synchronous ring writes from the m3_trace hooks, M3_SYNC_* bits (C3b). */
 static unsigned int sync;
 module_param(sync, uint, 0644);
+static unsigned int sync_gap_ms = 100;
+module_param(sync_gap_ms, uint, 0644);
+MODULE_PARM_DESC(sync_gap_ms, "minimum ms between synchronous ring writes; later triggers are batched (0: every trigger)");
 
 /* TOPRGU NONRST_REG breadcrumbs (C3f). */
 static bool crumb;
@@ -177,9 +187,12 @@ static void __iomem *rgu;
 static struct workqueue_struct *ring_wq;
 static bool rgu_dumped, pmic_dumped, chosen_dumped, ippc_dumped;
 static bool ready, prev_done;
-static unsigned int sync_writes, sync_skipped;
+static unsigned int sync_writes, sync_skipped, sync_batched;
+static u64 last_sync_ns;
 static void ring_tick(struct work_struct *work);
 static DECLARE_DELAYED_WORK(ring_work, ring_tick);
+static void sync_batch(struct work_struct *work);
+static DECLARE_DELAYED_WORK(sync_work, sync_batch);
 
 static u32 zcrc(const void *p, size_t n)
 {
@@ -670,8 +683,9 @@ static void rgu_state(u64 now_ms)
 
 	reloads = m3_boot_guard_reloads(&running);
 	if (sync)
-		diag("t=%llu.%03llu sync=%#x sync_writes=%u sync_skipped=%u\n",
-		     now_ms / 1000, now_ms % 1000, sync, sync_writes, sync_skipped);
+		diag("t=%llu.%03llu sync=%#x sync_writes=%u sync_skipped=%u sync_batched=%u gap_ms=%u\n",
+		     now_ms / 1000, now_ms % 1000, sync, sync_writes, sync_skipped, sync_batched,
+		     READ_ONCE(sync_gap_ms));
 	if (!rgu) {
 		diag("t=%llu.%03llu cpus=%u guard_reloads=%u%s rgu=unmapped\n",
 			now_ms / 1000, now_ms % 1000, num_online_cpus(), reloads,
@@ -773,8 +787,19 @@ static void prev_pstore(void)
 /* m3_trace hooks: write the ring now, before the step that was just logged runs. */
 void m3_trace_sync(unsigned int what)
 {
+	u64 gap_ns = (u64)READ_ONCE(sync_gap_ms) * NSEC_PER_MSEC;
+	u64 now;
+
 	if (!(READ_ONCE(sync) & what) || !READ_ONCE(ready))
 		return;
+	now = ktime_get_boottime_ns();
+	if (gap_ns && now - READ_ONCE(last_sync_ns) < gap_ns) {
+		/* Inside the window: one delayed write at its end (no-op if already queued). */
+		if (queue_delayed_work(ring_wq, &sync_work,
+				       nsecs_to_jiffies(READ_ONCE(last_sync_ns) + gap_ns - now) + 1))
+			sync_batched++;
+		return;
+	}
 	if (!mutex_trylock(&ring_lock)) {
 		sync_skipped++;
 		return;
@@ -783,6 +808,19 @@ void m3_trace_sync(unsigned int what)
 		pull();
 		flush_ring("sync", 0);
 		sync_writes++;
+		WRITE_ONCE(last_sync_ns, ktime_get_boottime_ns());
+	}
+	mutex_unlock(&ring_lock);
+}
+
+/* The batched write for triggers that fell inside a sync_gap_ms window. */
+static void sync_batch(struct work_struct *work)
+{
+	mutex_lock(&ring_lock);
+	if (!stopped) {
+		pull();
+		flush_ring("sync-batch", 0);
+		WRITE_ONCE(last_sync_ns, ktime_get_boottime_ns());
 	}
 	mutex_unlock(&ring_lock);
 }
@@ -972,8 +1010,8 @@ static int __init m3_diag_ring_init(void)
 	WRITE_ONCE(ready, true);
 	m3_bisect_watch_dwork(&ring_work, 27);
 	queue_delayed_work(ring_wq, &ring_work, HZ);
-	pr_info("collecting the kernel log for the %s partition ring every %u s until %u s, then every %u s (dump=%#x sync=%#x)\n",
-		M3_RING_PART, fast_period, fast_until, M3_RING_PERIOD, dump, sync);
+	pr_info("collecting the kernel log for the %s partition ring every %u s until %u s, then every %u s (dump=%#x sync=%#x sync_gap_ms=%u)\n",
+		M3_RING_PART, fast_period, fast_until, M3_RING_PERIOD, dump, sync, sync_gap_ms);
 	return 0;
 }
 late_initcall(m3_diag_ring_init);

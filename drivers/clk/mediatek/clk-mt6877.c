@@ -2455,9 +2455,17 @@ static const struct mtk_gate_regs imps_cg_regs = {
 	.sta_ofs = 0xe00,
 };
 
+/*
+ * The wrapper's CG registers are clocked by fi2c_pseudo_ck (ifrao_i2c_pseudo).
+ * Without CLK_OPS_PARENT_ENABLE, clk_disable_unused read and wrote them with
+ * that clock off (the i2c drivers gate it between transfers), and the first
+ * i2c5 transfer afterwards never completed (2 s mt6360-chg stall at init).
+ * MT8192/MT8195 imp_iic_wrap set the flag; MTK 4.19 skips such gates in
+ * disable_unused when the parent is off.
+ */
 #define GATE_IMPS(_id, _name)						\
-	GATE_MTK(_id, _name, "fi2c_pseudo_ck", &imps_cg_regs, _id,	\
-		 &mtk_clk_gate_ops_setclr)
+	GATE_MTK_FLAGS(_id, _name, "fi2c_pseudo_ck", &imps_cg_regs, _id,	\
+		       &mtk_clk_gate_ops_setclr, CLK_OPS_PARENT_ENABLE)
 
 static const struct mtk_gate imps_clks[] = {
 	GATE_IMPS(0, "imps_ap_clock_i2c5"),
