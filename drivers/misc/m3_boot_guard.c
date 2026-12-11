@@ -29,6 +29,12 @@
  * "healthy" stops the keepalive, disables TOPRGU, clears bit 13 and retires
  * the reboot notifier, so the guard no longer acts on that boot. Until then
  * the cap and the shim watchdog return the AP to LK fastboot as above.
+ *
+ * After it has retired, the notifier still honours an explicit request for
+ * the bootloader: "reboot,bootloader" (adb reboot bootloader) or "fastboot"
+ * re-sets bit 13, the LK fastboot request, so LK enters fastboot. It does
+ * not re-arm TOPRGU and does not touch any other reboot, so with a healthy
+ * system reboot,bootloader is the one software route back to LK fastboot.
  */
 #define pr_fmt(fmt) "m3_boot_guard: " fmt
 
@@ -213,8 +219,9 @@ static int guard_open(struct inode *inode, struct file *file)
 /*
  * Lab bring-up only (m3_boot_guard.stay=1): the boot is healthy, so stand
  * down for good. Stop the keepalive, disable TOPRGU and clear the RTC
- * fastboot request; the reboot notifier then does nothing, so a later
- * reboot is an ordinary one.
+ * fastboot request; the reboot notifier then only re-sets the RTC request
+ * for reboot,bootloader / fastboot (so LK fastboot still works), and every
+ * other reboot is an ordinary one.
  */
 static int guard_healthy(void)
 {
@@ -377,6 +384,18 @@ static const struct ctl_table guard_sysctl_table[] = {
 };
 
 /*
+ * A restart to the bootloader: init turns sys.powerctl reboot,bootloader into
+ * kernel_restart("bootloader"); adb reboot fastboot gives "fastboot". Either
+ * must reach LK fastboot. Any other command (or a NULL/power-off/halt) is an
+ * ordinary reboot as far as this exception is concerned.
+ */
+static bool reboot_to_bootloader(unsigned long action, const void *data)
+{
+	return action == SYS_RESTART && data &&
+	       (sysfs_streq(data, "bootloader") || sysfs_streq(data, "fastboot"));
+}
+
+/*
  * Any orderly restart, halt or power-off (init's reboot,bootloader, a
  * userspace shutdown, the guard's own reboot) re-sets the RTC request and
  * arms the single-stage watchdog, so a stalled restart or a power-off
@@ -389,6 +408,18 @@ static int guard_reboot_notify(struct notifier_block *nb, unsigned long action, 
 	mutex_lock(&guard_lock);
 	if (retired) {
 		mutex_unlock(&guard_lock);
+		/*
+		 * The guard stood down (stay mode, boot healthy). A reboot is
+		 * ordinary -- except reboot,bootloader / fastboot, which must
+		 * still reach LK fastboot. Re-set the RTC request only (TOPRGU
+		 * stays disabled); LK then enters fastboot. stay=0 never retires,
+		 * so this path is dead there and stay=0 is unchanged.
+		 */
+		if (reboot_to_bootloader(action, data)) {
+			ret = m3_boot_guard_rtc_fastboot(true);
+			pr_emerg("restart (%s): retired guard re-set RTC fastboot request %s\n",
+				 (const char *)data, ret ? "failed" : "ok");
+		}
 		return NOTIFY_DONE;
 	}
 	stop_keepalive("system going down");
