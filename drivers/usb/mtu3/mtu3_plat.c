@@ -397,6 +397,8 @@ static int mtu3_probe(struct platform_device *pdev)
 			dev_err(dev, "failed to initialize gadget\n");
 			goto comm_exit;
 		}
+		/* Device only: do not follow the ID pin. */
+		ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_DEVICE);
 		break;
 	case USB_DR_MODE_HOST:
 		ret = ssusb_host_init(ssusb, node);
