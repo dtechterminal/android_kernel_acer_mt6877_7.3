@@ -43,6 +43,8 @@
 #define DISP_GAMMA_LUT_12BIT_B			GENMASK(11, 0)
 
 struct mtk_disp_gamma_data {
+	/* MT6877: relay only and no LUT (lut_size 0: no GAMMA_LUT property) */
+	bool relay;
 	bool has_dither;
 	bool lut_diff;
 	u16 lut_bank_size;
@@ -125,7 +127,7 @@ void mtk_gamma_set(struct device *dev, struct drm_crtc_state *state)
 	unsigned int i;
 
 	/* If there's no gamma lut there's nothing to do here. */
-	if (!state->gamma_lut)
+	if (!state->gamma_lut || !gamma->data->lut_size)
 		return;
 
 	num_lut_banks = gamma->data->lut_size / gamma->data->lut_bank_size;
@@ -217,6 +219,9 @@ void mtk_gamma_config(struct device *dev, unsigned int w,
 	sz |= FIELD_PREP(DISP_GAMMA_SIZE_VSIZE, h);
 
 	mtk_ddp_write(cmdq_pkt, sz, &gamma->cmdq_reg, gamma->regs, DISP_GAMMA_SIZE);
+	if (gamma->data && gamma->data->relay)
+		mtk_ddp_write(cmdq_pkt, GAMMA_RELAY_MODE, &gamma->cmdq_reg, gamma->regs,
+			      DISP_GAMMA_CFG);
 	if (gamma->data && gamma->data->has_dither)
 		mtk_dither_set_common(gamma->regs, &gamma->cmdq_reg, bpc,
 				      DISP_GAMMA_CFG, GAMMA_DITHERING, cmdq_pkt);
@@ -314,7 +319,13 @@ static const struct mtk_disp_gamma_data mt8195_gamma_driver_data = {
 	.lut_size = 1024,
 };
 
+static const struct mtk_disp_gamma_data mt6877_gamma_driver_data = {
+	.relay = true,
+};
+
 static const struct of_device_id mtk_disp_gamma_driver_dt_match[] = {
+	{ .compatible = "mediatek,mt6877-disp-gamma",
+	  .data = &mt6877_gamma_driver_data},
 	{ .compatible = "mediatek,mt8173-disp-gamma",
 	  .data = &mt8173_gamma_driver_data},
 	{ .compatible = "mediatek,mt8183-disp-gamma",

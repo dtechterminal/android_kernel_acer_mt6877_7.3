@@ -19,6 +19,9 @@
 #define DISP_COLOR_START_MT2701			0x0f00
 #define DISP_COLOR_START_MT8167			0x0400
 #define DISP_COLOR_START_MT8173			0x0c00
+#define DISP_COLOR_SHADOW_CTRL_MT6877		0x0cb0
+#define COLOR_BYPASS_SHADOW			BIT(0)
+#define COLOR_8BIT_SWITCH			BIT(25)
 #define DISP_COLOR_START(comp)			((comp)->data->color_offset)
 #define DISP_COLOR_WIDTH(comp)			(DISP_COLOR_START(comp) + 0x50)
 #define DISP_COLOR_HEIGHT(comp)			(DISP_COLOR_START(comp) + 0x54)
@@ -28,6 +31,8 @@
 
 struct mtk_disp_color_data {
 	unsigned int color_offset;
+	/* Shadow control register to bypass (MT6877), 0 if none */
+	unsigned int shadow_ctrl;
 };
 
 /*
@@ -63,6 +68,9 @@ void mtk_color_config(struct device *dev, unsigned int w,
 {
 	struct mtk_disp_color *color = dev_get_drvdata(dev);
 
+	if (color->data->shadow_ctrl)
+		mtk_ddp_write_mask(cmdq_pkt, COLOR_BYPASS_SHADOW, &color->cmdq_reg,
+				   color->regs, color->data->shadow_ctrl, COLOR_BYPASS_SHADOW);
 	mtk_ddp_write(cmdq_pkt, w, &color->cmdq_reg, color->regs, DISP_COLOR_WIDTH(color));
 	mtk_ddp_write(cmdq_pkt, h, &color->cmdq_reg, color->regs, DISP_COLOR_HEIGHT(color));
 }
@@ -71,7 +79,9 @@ void mtk_color_start(struct device *dev)
 {
 	struct mtk_disp_color *color = dev_get_drvdata(dev);
 
-	writel(COLOR_BYPASS_ALL | COLOR_SEQ_SEL,
+	/* MT6877: OVL sends 8 bits per channel (stock source_bpc = 8). */
+	writel(COLOR_BYPASS_ALL | COLOR_SEQ_SEL |
+	       (color->data->shadow_ctrl ? COLOR_8BIT_SWITCH : 0),
 	       color->regs + DISP_COLOR_CFG_MAIN);
 	writel(0x1, color->regs + DISP_COLOR_START(color));
 }
@@ -144,7 +154,14 @@ static const struct mtk_disp_color_data mt8173_color_driver_data = {
 	.color_offset = DISP_COLOR_START_MT8173,
 };
 
+static const struct mtk_disp_color_data mt6877_color_driver_data = {
+	.color_offset = DISP_COLOR_START_MT8173,
+	.shadow_ctrl = DISP_COLOR_SHADOW_CTRL_MT6877,
+};
+
 static const struct of_device_id mtk_disp_color_driver_dt_match[] = {
+	{ .compatible = "mediatek,mt6877-disp-color",
+	  .data = &mt6877_color_driver_data},
 	{ .compatible = "mediatek,mt2701-disp-color",
 	  .data = &mt2701_color_driver_data},
 	{ .compatible = "mediatek,mt8167-disp-color",

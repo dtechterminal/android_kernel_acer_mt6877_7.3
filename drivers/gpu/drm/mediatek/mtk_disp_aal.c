@@ -21,6 +21,9 @@
 #define DISP_AAL_CFG				0x0020
 #define AAL_RELAY_MODE					BIT(0)
 #define AAL_GAMMA_LUT_EN				BIT(1)
+#define AAL_8BIT_SWITCH					BIT(8)
+#define DISP_AAL_SHADOW_CTRL_MT6877		0x00f0
+#define AAL_BYPASS_SHADOW				BIT(0)
 #define DISP_AAL_SIZE				0x0030
 #define DISP_AAL_SIZE_HSIZE				GENMASK(28, 16)
 #define DISP_AAL_SIZE_VSIZE				GENMASK(12, 0)
@@ -34,6 +37,8 @@
 
 struct mtk_disp_aal_data {
 	bool has_gamma;
+	/* MT6877: relay only, 8-bit input, shadow registers bypassed */
+	bool relay;
 };
 
  /**
@@ -74,8 +79,14 @@ void mtk_aal_config(struct device *dev, unsigned int w,
 	sz = FIELD_PREP(DISP_AAL_SIZE_HSIZE, w);
 	sz |= FIELD_PREP(DISP_AAL_SIZE_VSIZE, h);
 
+	if (aal->data && aal->data->relay)
+		mtk_ddp_write_mask(cmdq_pkt, AAL_BYPASS_SHADOW, &aal->cmdq_reg, aal->regs,
+				   DISP_AAL_SHADOW_CTRL_MT6877, AAL_BYPASS_SHADOW);
 	mtk_ddp_write(cmdq_pkt, sz, &aal->cmdq_reg, aal->regs, DISP_AAL_SIZE);
 	mtk_ddp_write(cmdq_pkt, sz, &aal->cmdq_reg, aal->regs, DISP_AAL_OUTPUT_SIZE);
+	if (aal->data && aal->data->relay)
+		mtk_ddp_write(cmdq_pkt, AAL_RELAY_MODE | AAL_8BIT_SWITCH, &aal->cmdq_reg,
+			      aal->regs, DISP_AAL_CFG);
 }
 
 /**
@@ -209,7 +220,12 @@ static const struct mtk_disp_aal_data mt8173_aal_driver_data = {
 	.has_gamma = true,
 };
 
+static const struct mtk_disp_aal_data mt6877_aal_driver_data = {
+	.relay = true,
+};
+
 static const struct of_device_id mtk_disp_aal_driver_dt_match[] = {
+	{ .compatible = "mediatek,mt6877-disp-aal", .data = &mt6877_aal_driver_data },
 	{ .compatible = "mediatek,mt8173-disp-aal", .data = &mt8173_aal_driver_data },
 	{ .compatible = "mediatek,mt8183-disp-aal" },
 	{ /* sentinel */ }

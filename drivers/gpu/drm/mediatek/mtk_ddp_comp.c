@@ -28,6 +28,8 @@
 #define DITHER_ENGINE_EN			BIT(1)
 #define DISP_DITHERING				BIT(2)
 #define DISP_REG_DITHER_SIZE			0x0030
+#define MT6877_DISP_REG_DITHER_SHADOW		0x015c
+#define MT6877_DITHER_BYPASS_SHADOW		BIT(0)
 #define DISP_REG_DITHER_5			0x0114
 #define DISP_REG_DITHER_7			0x011c
 #define DISP_REG_DITHER_15			0x013c
@@ -56,6 +58,8 @@
 #define DISP_REG_POSTMASK_CFG			0x0020
 #define POSTMASK_RELAY_MODE				BIT(0)
 #define DISP_REG_POSTMASK_SIZE			0x0030
+#define MT6877_DISP_REG_POSTMASK_SHADOW		0x0024
+#define MT6877_POSTMASK_BYPASS_SHADOW		BIT(1)
 
 #define DISP_REG_UFO_START			0x0000
 #define UFO_BYPASS				BIT(2)
@@ -64,6 +68,8 @@ struct mtk_ddp_comp_dev {
 	struct clk *clk;
 	void __iomem *regs;
 	struct cmdq_client_reg cmdq_reg;
+	/* MT6877 PQ block: relay only, shadow registers bypassed (stock need_bypass_shadow) */
+	bool mt6877_relay;
 };
 
 void mtk_ddp_write(struct cmdq_pkt *cmdq_pkt, unsigned int value,
@@ -157,9 +163,15 @@ static void mtk_dither_config(struct device *dev, unsigned int w,
 {
 	struct mtk_ddp_comp_dev *priv = dev_get_drvdata(dev);
 
+	if (priv->mt6877_relay)
+		mtk_ddp_write_mask(cmdq_pkt, MT6877_DITHER_BYPASS_SHADOW, &priv->cmdq_reg,
+				   priv->regs, MT6877_DISP_REG_DITHER_SHADOW,
+				   MT6877_DITHER_BYPASS_SHADOW);
 	mtk_ddp_write(cmdq_pkt, w << 16 | h, &priv->cmdq_reg, priv->regs, DISP_REG_DITHER_SIZE);
 	mtk_ddp_write(cmdq_pkt, DITHER_RELAY_MODE, &priv->cmdq_reg, priv->regs,
 		      DISP_REG_DITHER_CFG);
+	if (priv->mt6877_relay)
+		return;
 	mtk_dither_set_common(priv->regs, &priv->cmdq_reg, bpc, DISP_REG_DITHER_CFG,
 			      DITHER_ENGINE_EN, cmdq_pkt);
 }
@@ -241,6 +253,10 @@ static void mtk_postmask_config(struct device *dev, unsigned int w,
 {
 	struct mtk_ddp_comp_dev *priv = dev_get_drvdata(dev);
 
+	if (priv->mt6877_relay)
+		mtk_ddp_write_mask(cmdq_pkt, MT6877_POSTMASK_BYPASS_SHADOW, &priv->cmdq_reg,
+				   priv->regs, MT6877_DISP_REG_POSTMASK_SHADOW,
+				   MT6877_POSTMASK_BYPASS_SHADOW);
 	mtk_ddp_write(cmdq_pkt, w << 16 | h, &priv->cmdq_reg, priv->regs,
 		      DISP_REG_POSTMASK_SIZE);
 	mtk_ddp_write(cmdq_pkt, POSTMASK_RELAY_MODE, &priv->cmdq_reg,
@@ -459,6 +475,7 @@ static const struct mtk_ddp_comp_match mtk_ddp_matches[DDP_COMPONENT_DRM_ID_MAX]
 	[DDP_COMPONENT_AAL1]		= { MTK_DISP_AAL,		1, &ddp_aal },
 	[DDP_COMPONENT_BLS]		= { MTK_DISP_BLS,		0, NULL },
 	[DDP_COMPONENT_CCORR]		= { MTK_DISP_CCORR,		0, &ddp_ccorr },
+	[DDP_COMPONENT_CCORR1]		= { MTK_DISP_CCORR,		1, &ddp_ccorr },
 	[DDP_COMPONENT_COLOR0]		= { MTK_DISP_COLOR,		0, &ddp_color },
 	[DDP_COMPONENT_COLOR1]		= { MTK_DISP_COLOR,		1, &ddp_color },
 	[DDP_COMPONENT_DITHER0]		= { MTK_DISP_DITHER,		0, &ddp_dither },
@@ -689,6 +706,9 @@ int mtk_ddp_comp_init(struct device *dev, struct device_node *node, struct mtk_d
 	priv->regs = devm_of_iomap(dev, node, 0, NULL);
 	if (IS_ERR(priv->regs))
 		return PTR_ERR(priv->regs);
+
+	priv->mt6877_relay = of_device_is_compatible(node, "mediatek,mt6877-disp-dither") ||
+			     of_device_is_compatible(node, "mediatek,mt6877-disp-postmask");
 
 	priv->clk = of_clk_get(node, 0);
 	if (IS_ERR(priv->clk))

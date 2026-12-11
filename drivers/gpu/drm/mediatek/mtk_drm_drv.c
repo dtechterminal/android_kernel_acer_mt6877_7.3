@@ -142,10 +142,21 @@ static const unsigned int mt8173_mtk_ddp_ext[] = {
 	DDP_COMPONENT_DPI0,
 };
 
+/*
+ * The PQ blocks are in the path so the CRTC has a CTM (CCORR0). All but CCORR0 run in
+ * relay mode; CCORR1 is the second CCORR of the chain.
+ */
 static const unsigned int mt6877_mtk_ddp_main[] = {
 	DDP_COMPONENT_OVL_2L0,
 	DDP_COMPONENT_OVL0,
 	DDP_COMPONENT_RDMA0,
+	DDP_COMPONENT_COLOR0,
+	DDP_COMPONENT_CCORR,
+	DDP_COMPONENT_CCORR1,
+	DDP_COMPONENT_AAL0,
+	DDP_COMPONENT_GAMMA,
+	DDP_COMPONENT_POSTMASK0,
+	DDP_COMPONENT_DITHER0,
 	DDP_COMPONENT_DSI0,
 };
 
@@ -754,6 +765,18 @@ static const struct component_master_ops mtk_drm_ops = {
 };
 
 static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
+	{ .compatible = "mediatek,mt6877-disp-aal",
+	  .data = (void *)MTK_DISP_AAL },
+	{ .compatible = "mediatek,mt6877-disp-ccorr",
+	  .data = (void *)MTK_DISP_CCORR },
+	{ .compatible = "mediatek,mt6877-disp-color",
+	  .data = (void *)MTK_DISP_COLOR },
+	{ .compatible = "mediatek,mt6877-disp-dither",
+	  .data = (void *)MTK_DISP_DITHER },
+	{ .compatible = "mediatek,mt6877-disp-gamma",
+	  .data = (void *)MTK_DISP_GAMMA },
+	{ .compatible = "mediatek,mt6877-disp-postmask",
+	  .data = (void *)MTK_DISP_POSTMASK },
 	{ .compatible = "mediatek,mt8167-disp-aal",
 	  .data = (void *)MTK_DISP_AAL},
 	{ .compatible = "mediatek,mt8173-disp-aal",
