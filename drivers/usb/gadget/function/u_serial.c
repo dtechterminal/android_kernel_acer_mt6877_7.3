@@ -25,6 +25,7 @@
 #include <linux/export.h>
 #include <linux/module.h>
 #include <linux/console.h>
+#include <linux/sizes.h>
 #include <linux/kstrtox.h>
 #include <linux/kthread.h>
 #include <linux/workqueue.h>
@@ -100,7 +101,11 @@
  */
 #define QUEUE_SIZE		16
 #define WRITE_BUF_SIZE		8192		/* TX only */
+#ifdef CONFIG_M3_DIAG_USB_CONSOLE
+#define GS_CONSOLE_BUF_SIZE	SZ_1M		/* lab: keep the log until a host reads */
+#else
 #define GS_CONSOLE_BUF_SIZE	8192
+#endif
 
 /* Prevents race conditions while accessing gser->ioport */
 static DEFINE_SPINLOCK(serial_port_lock);
@@ -1203,6 +1208,40 @@ static void gs_console_exit(struct gs_port *port)
 	kfree(cons);
 	port->console = NULL;
 }
+
+#ifdef CONFIG_M3_DIAG_USB_CONSOLE
+/* Lab: one kernel log line on the ttyGS0 console's state (u_serial.h). */
+void gserial_console_diag(void)
+{
+	struct gs_port *port;
+	struct gs_console *cons;
+	unsigned int queued = 0, size = 0;
+	size_t missed = 0;
+	bool connected = false, busy = false;
+
+	mutex_lock(&ports[0].lock);
+	port = ports[0].port;
+	cons = port ? port->console : NULL;
+	if (cons) {
+		spin_lock_irq(&cons->lock);
+		queued = kfifo_len(&cons->buf);
+		size = kfifo_size(&cons->buf);
+		missed = cons->missed;
+		connected = cons->req;
+		busy = cons->req && cons->req->length;
+		spin_unlock_irq(&cons->lock);
+	}
+	mutex_unlock(&ports[0].lock);
+	if (!port)
+		pr_info("m3_udc: ttyGS0: no port\n");
+	else if (!cons)
+		pr_info("m3_udc: ttyGS0: no console\n");
+	else
+		pr_info("m3_udc: ttyGS0 console: %s%s, queued %u/%u, dropped %zu\n",
+			connected ? "connected" : "not connected",
+			busy ? " (IN transfer pending)" : "", queued, size, missed);
+}
+#endif
 
 ssize_t gserial_set_console(unsigned char port_num, const char *page, size_t count)
 {

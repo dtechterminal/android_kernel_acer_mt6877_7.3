@@ -1950,6 +1950,49 @@ static const struct bus_type gadget_bus_type = {
 	.match = gadget_match_driver,
 };
 
+#ifdef CONFIG_M3_DIAG_USB_CONSOLE
+/*
+ * Lab: every 10 s, one kernel log line per UDC and one for the ttyGS0 console, so the
+ * log ring shows why a host saw no device. Runs on its own work item, not the ring's.
+ */
+#include "../function/u_serial.h"
+
+#define M3_UDC_PERIOD	(10 * HZ)
+
+static void m3_udc_log(struct work_struct *work);
+static DECLARE_DELAYED_WORK(m3_udc_work, m3_udc_log);
+
+static void m3_udc_log(struct work_struct *work)
+{
+	struct usb_udc *udc;
+	unsigned int n = 0;
+
+	mutex_lock(&udc_lock);
+	list_for_each_entry(udc, &udc_list, list) {
+		struct usb_gadget *g = udc->gadget;
+
+		n++;
+		pr_info("m3_udc: %s state=%s driver=%s speed=%s vbus=%d started=%d allow_connect=%d connected=%d deactivated=%d\n",
+			dev_name(&udc->dev), usb_state_string(g->state),
+			udc->driver ? udc->driver->driver.name : "-",
+			usb_speed_string(g->speed), udc->vbus, udc->started,
+			udc->allow_connect, g->connected, g->deactivated);
+	}
+	mutex_unlock(&udc_lock);
+	if (!n)
+		pr_info("m3_udc: no UDC registered\n");
+	gserial_console_diag();
+	queue_delayed_work(system_dfl_wq, &m3_udc_work, M3_UDC_PERIOD);
+}
+
+static int __init m3_udc_log_init(void)
+{
+	queue_delayed_work(system_dfl_wq, &m3_udc_work, M3_UDC_PERIOD);
+	return 0;
+}
+late_initcall(m3_udc_log_init);
+#endif
+
 static int __init usb_udc_init(void)
 {
 	int rc;

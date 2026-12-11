@@ -67,6 +67,10 @@ void gserial_free_line(unsigned char port_line);
 ssize_t gserial_set_console(unsigned char port_num, const char *page, size_t count);
 ssize_t gserial_get_console(unsigned char port_num, char *page);
 
+#ifdef CONFIG_M3_DIAG_USB_CONSOLE
+void gserial_console_diag(void);
+#endif
+
 #endif /* CONFIG_U_SERIAL_CONSOLE */
 
 /* connect/disconnect is handled by individual functions */

@@ -644,5 +644,19 @@ config M3_DIAG_RING
 	  writes while an ext2/3/4 filesystem extends into the ring. Never
 	  enable this in a release image.
 
+config M3_DIAG_USB_CONSOLE
+	bool "Acer M3 lab USB serial console aids"
+	depends on USB_GADGET=y && USB_U_SERIAL=y && U_SERIAL_CONSOLE
+	help
+	  Lab-only, for a built-in serial gadget (USB_G_SERIAL=y) with
+	  console=ttyGS0. The ttyGS console buffer grows from 8 KiB to
+	  1 MiB, so the log printed before a host reads the port (from the
+	  console's registration on, the replayed boot log included) is
+	  kept instead of dropped. Every 10 s the kernel log gets one line
+	  per UDC (gadget state, bound driver, speed, vbus/started/connect
+	  flags) and one for the ttyGS0 console (connected, queued and
+	  dropped bytes), so a log read later shows why a host saw nothing.
+	  Never enable this in a release image.
+
 source "drivers/misc/mtk_mddp/Kconfig"
 endmenu
