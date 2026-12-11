@@ -12,6 +12,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/iio/consumer.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/property.h>
 #include <video/mipi_display.h>
@@ -22,6 +23,12 @@ struct st7785m_panel {
 	struct iio_channel *touch_id;
 	/* LK left the panel initialised and showing its logo (D70). */
 	bool handover;
+#if IS_ENABLED(CONFIG_DRM_PANEL_AI_ST7785M_M3_LAB)
+	struct mutex lab_lock;
+	char lab_last[160];
+	char lab_read[160];
+	int lab_c6;		/* last C6 sent through the lab node, -1: none */
+#endif
 };
 
 static bool handover = true;
@@ -296,6 +303,306 @@ static int st7785m_get_modes(struct drm_panel *panel,
 	return 1;
 }
 
+#if IS_ENABLED(CONFIG_DRM_PANEL_AI_ST7785M_M3_LAB)
+/*
+ * Lab only (round 5x, panel tearing): send arbitrary panel commands and read
+ * panel registers while the display runs. mtk_dsi's transfer stops video
+ * mode, sends the packet in command mode (LP) and restarts video mode, so
+ * each command costs at most a frame.
+ */
+static int st7785m_lab_parse(const char *buf, u8 *out, size_t max, bool *generic,
+			     bool *forced)
+{
+	char tmp[256], *p = tmp, *tok;
+	size_t n = 0;
+
+	*forced = false;
+	strscpy(tmp, buf, sizeof(tmp));
+	while ((tok = strsep(&p, " \t\n,")) != NULL) {
+		unsigned int v;
+
+		if (!*tok)
+			continue;
+		if (!n && !*forced && (!strcasecmp(tok, "gen") || !strcasecmp(tok, "dcs"))) {
+			*generic = !strcasecmp(tok, "gen");
+			*forced = true;
+			continue;
+		}
+		if (n == max || kstrtouint(tok, 16, &v) || v > 0xff)
+			return -EINVAL;
+		out[n++] = v;
+	}
+	if (!n)
+		return -EINVAL;
+	if (!*forced)
+		*generic = out[0] >= 0xb0;
+	return n;
+}
+
+static int st7785m_lab_ready(struct st7785m_panel *ctx)
+{
+	return ctx->panel.prepared ? 0 : -ENODEV;
+}
+
+static void st7785m_lab_hex(char *dst, size_t size, const u8 *b, size_t n)
+{
+	size_t i, off = 0;
+
+	dst[0] = 0;
+	for (i = 0; i < n && off + 4 < size; i++)
+		off += scnprintf(dst + off, size - off, "%s%02x", i ? " " : "", b[i]);
+}
+
+static ssize_t st7785m_lab_send(struct st7785m_panel *ctx, const u8 *b, size_t n,
+				bool generic)
+{
+	char hex[120];
+	ssize_t ret;
+
+	ret = st7785m_lab_ready(ctx);
+	if (!ret)
+		ret = generic ? mipi_dsi_generic_write(ctx->dsi, b, n) :
+				mipi_dsi_dcs_write_buffer(ctx->dsi, b, n);
+	st7785m_lab_hex(hex, sizeof(hex), b, n);
+	scnprintf(ctx->lab_last, sizeof(ctx->lab_last), "%s %s -> %zd\n",
+		  generic ? "gen" : "dcs", hex, ret);
+	dev_info(&ctx->dsi->dev, "lab: %s", ctx->lab_last);
+	return ret;
+}
+
+static ssize_t panel_cmd_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct st7785m_panel *ctx = dev_get_drvdata(dev);
+	bool generic, forced;
+	u8 b[32];
+	ssize_t ret;
+	int n;
+
+	n = st7785m_lab_parse(buf, b, sizeof(b), &generic, &forced);
+	if (n < 0)
+		return n;
+	mutex_lock(&ctx->lab_lock);
+	ret = st7785m_lab_send(ctx, b, n, generic);
+	if (ret >= 0 && b[0] == 0xc6 && n >= 2)
+		ctx->lab_c6 = b[n - 1];
+	mutex_unlock(&ctx->lab_lock);
+	return ret < 0 ? ret : count;
+}
+
+static ssize_t panel_cmd_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	struct st7785m_panel *ctx = dev_get_drvdata(dev);
+	ssize_t ret;
+
+	mutex_lock(&ctx->lab_lock);
+	ret = sysfs_emit(buf, "%s", ctx->lab_last[0] ? ctx->lab_last : "none\n");
+	mutex_unlock(&ctx->lab_lock);
+	return ret;
+}
+static DEVICE_ATTR_RW(panel_cmd);
+
+/* "0f" sends C6 in the stock tables' shape: generic c6 00 0f. */
+static ssize_t c6_store(struct device *dev, struct device_attribute *attr,
+			const char *buf, size_t count)
+{
+	struct st7785m_panel *ctx = dev_get_drvdata(dev);
+	unsigned int v;
+	u8 b[3];
+	ssize_t ret;
+
+	if (kstrtouint(buf, 16, &v) || v > 0xff)
+		return -EINVAL;
+	b[0] = 0xc6;
+	b[1] = 0x00;
+	b[2] = v;
+	mutex_lock(&ctx->lab_lock);
+	ret = st7785m_lab_send(ctx, b, sizeof(b), true);
+	if (ret >= 0)
+		ctx->lab_c6 = v;
+	mutex_unlock(&ctx->lab_lock);
+	return ret < 0 ? ret : count;
+}
+
+static ssize_t c6_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct st7785m_panel *ctx = dev_get_drvdata(dev);
+
+	if (ctx->lab_c6 < 0)
+		return sysfs_emit(buf, "unset (LK's value; tables: low 0f, high 7f)\n");
+	return sysfs_emit(buf, "%02x\n", ctx->lab_c6);
+}
+static DEVICE_ATTR_RW(c6);
+
+static int st7785m_lab_read(struct st7785m_panel *ctx, bool generic,
+			    const u8 *params, size_t np, u8 *out, size_t len)
+{
+	int ret = st7785m_lab_ready(ctx);
+
+	if (ret)
+		return ret;
+	ret = mipi_dsi_set_maximum_return_packet_size(ctx->dsi, len);
+	if (ret < 0)
+		return ret;
+	if (generic)
+		return mipi_dsi_generic_read(ctx->dsi, params, np, out, len);
+	return mipi_dsi_dcs_read(ctx->dsi, params[0], out, len);
+}
+
+/* Write "<reg> [len]" (hex reg, decimal len 1..10, "gen" prefix allowed), then read. */
+static ssize_t panel_read_store(struct device *dev, struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct st7785m_panel *ctx = dev_get_drvdata(dev);
+	char tmp[64], *p = tmp, *tok, hex[64];
+	bool generic = false, forced = false;
+	unsigned int reg = 0x100, len = 1;
+	u8 out[10], r;
+	int ret, field = 0;
+
+	strscpy(tmp, buf, sizeof(tmp));
+	while ((tok = strsep(&p, " \t\n,")) != NULL) {
+		if (!*tok)
+			continue;
+		if (!field && !forced && (!strcasecmp(tok, "gen") || !strcasecmp(tok, "dcs"))) {
+			generic = !strcasecmp(tok, "gen");
+			forced = true;
+		} else if (!field++) {
+			if (kstrtouint(tok, 16, &reg) || reg > 0xff)
+				return -EINVAL;
+		} else if (kstrtouint(tok, 10, &len) || !len || len > sizeof(out)) {
+			return -EINVAL;
+		}
+	}
+	if (reg > 0xff)
+		return -EINVAL;
+	r = reg;
+	mutex_lock(&ctx->lab_lock);
+	ret = st7785m_lab_read(ctx, generic, &r, 1, out, len);
+	if (ret >= 0) {
+		st7785m_lab_hex(hex, sizeof(hex), out, ret);
+		scnprintf(ctx->lab_read, sizeof(ctx->lab_read), "%s %02x: %d byte(s) %s\n",
+			  generic ? "gen" : "dcs", r, ret, hex);
+	} else {
+		scnprintf(ctx->lab_read, sizeof(ctx->lab_read), "%s %02x: error %d\n",
+			  generic ? "gen" : "dcs", r, ret);
+	}
+	dev_info(dev, "lab: read %s", ctx->lab_read);
+	mutex_unlock(&ctx->lab_lock);
+	return ret < 0 ? ret : count;
+}
+
+static ssize_t panel_read_show(struct device *dev, struct device_attribute *attr,
+			       char *buf)
+{
+	struct st7785m_panel *ctx = dev_get_drvdata(dev);
+	ssize_t ret;
+
+	mutex_lock(&ctx->lab_lock);
+	ret = sysfs_emit(buf, "%s", ctx->lab_read[0] ? ctx->lab_read : "none\n");
+	mutex_unlock(&ctx->lab_lock);
+	return ret;
+}
+static DEVICE_ATTR_RW(panel_read);
+
+static int st7785m_lab_emit_read(struct st7785m_panel *ctx, char *buf, int off,
+				 const char *name, u8 reg, size_t len)
+{
+	char hex[64];
+	u8 out[10];
+	int ret;
+
+	ret = st7785m_lab_read(ctx, false, &reg, 1, out, len);
+	if (ret < 0)
+		return off + sysfs_emit_at(buf, off, "%s (%02x): error %d\n", name, reg, ret);
+	st7785m_lab_hex(hex, sizeof(hex), out, ret);
+	return off + sysfs_emit_at(buf, off, "%s (%02x): %s\n", name, reg, hex);
+}
+
+static ssize_t panel_id_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	struct st7785m_panel *ctx = dev_get_drvdata(dev);
+	int voltage = -1, ret = -ENODEV, off = 0;
+
+	if (ctx->touch_id)
+		ret = iio_read_channel_processed(ctx->touch_id, &voltage);
+	off += sysfs_emit_at(buf, off, "touch_id: %d (ret %d), table: %s\n", voltage, ret,
+			     st7785m_uses_low_id(ctx) ? "low (C6 0f)" : "high (C6 7f)");
+	mutex_lock(&ctx->lab_lock);
+	off = st7785m_lab_emit_read(ctx, buf, off, "RDDID", MIPI_DCS_GET_DISPLAY_ID, 3);
+	off = st7785m_lab_emit_read(ctx, buf, off, "RDID1", 0xda, 1);
+	off = st7785m_lab_emit_read(ctx, buf, off, "RDID2", 0xdb, 1);
+	off = st7785m_lab_emit_read(ctx, buf, off, "RDID3", 0xdc, 1);
+	mutex_unlock(&ctx->lab_lock);
+	return off;
+}
+static DEVICE_ATTR_RO(panel_id);
+
+static ssize_t panel_mode_show(struct device *dev, struct device_attribute *attr,
+			       char *buf)
+{
+	struct st7785m_panel *ctx = dev_get_drvdata(dev);
+	const struct drm_display_mode *m = &st7785m_mode;
+	int off = 0;
+
+	off += sysfs_emit_at(buf, off,
+			     "mode: " DRM_MODE_FMT " (%d mHz nominal)\n",
+			     DRM_MODE_ARG(m),
+			     (int)DIV_ROUND_CLOSEST_ULL((u64)m->clock * 1000000,
+						     m->htotal * m->vtotal));
+	off += sysfs_emit_at(buf, off, "dsi: lanes %u format %d mode_flags %#lx (%s)\n",
+			     ctx->dsi->lanes, ctx->dsi->format, ctx->dsi->mode_flags,
+			     ctx->dsi->mode_flags & MIPI_DSI_MODE_VIDEO ? "video" : "command");
+	off += sysfs_emit_at(buf, off, "prepared %d handover-pending %d lab-c6 %d\n",
+			     ctx->panel.prepared, ctx->handover, ctx->lab_c6);
+	mutex_lock(&ctx->lab_lock);
+	off = st7785m_lab_emit_read(ctx, buf, off, "RDDPM", MIPI_DCS_GET_POWER_MODE, 1);
+	off = st7785m_lab_emit_read(ctx, buf, off, "RDDMADCTL", MIPI_DCS_GET_ADDRESS_MODE, 1);
+	off = st7785m_lab_emit_read(ctx, buf, off, "RDDCOLMOD", MIPI_DCS_GET_PIXEL_FORMAT, 1);
+	off = st7785m_lab_emit_read(ctx, buf, off, "RDDIM", MIPI_DCS_GET_DISPLAY_MODE, 1);
+	off = st7785m_lab_emit_read(ctx, buf, off, "RDDSM", MIPI_DCS_GET_SIGNAL_MODE, 1);
+	off = st7785m_lab_emit_read(ctx, buf, off, "RDSCL", MIPI_DCS_GET_SCANLINE, 2);
+	mutex_unlock(&ctx->lab_lock);
+	return off;
+}
+static DEVICE_ATTR_RO(panel_mode);
+
+static struct attribute *st7785m_lab_attrs[] = {
+	&dev_attr_panel_cmd.attr,
+	&dev_attr_c6.attr,
+	&dev_attr_panel_read.attr,
+	&dev_attr_panel_id.attr,
+	&dev_attr_panel_mode.attr,
+	NULL
+};
+
+static const struct attribute_group st7785m_lab_group = {
+	.attrs = st7785m_lab_attrs,
+};
+
+static int st7785m_lab_init(struct st7785m_panel *ctx)
+{
+	struct device *dev = &ctx->dsi->dev;
+	int ret;
+
+	ret = devm_mutex_init(dev, &ctx->lab_lock);
+	if (ret)
+		return ret;
+	ctx->lab_c6 = -1;
+	ret = devm_device_add_group(dev, &st7785m_lab_group);
+	if (!ret)
+		dev_info(dev, "lab: panel_cmd, c6, panel_read, panel_id, panel_mode\n");
+	return ret;
+}
+#else
+static int st7785m_lab_init(struct st7785m_panel *ctx)
+{
+	return 0;
+}
+#endif
+
 static const struct drm_panel_funcs st7785m_panel_funcs = {
 	.prepare = st7785m_prepare,
 	.unprepare = st7785m_unprepare,
@@ -345,6 +652,9 @@ static int st7785m_probe(struct mipi_dsi_device *dsi)
 	dsi->format = MIPI_DSI_FMT_RGB888;
 	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_LPM |
 			  MIPI_DSI_CLOCK_NON_CONTINUOUS;
+	ret = st7785m_lab_init(ctx);
+	if (ret)
+		return ret;
 	drm_panel_add(&ctx->panel);
 
 	ret = mipi_dsi_attach(dsi);

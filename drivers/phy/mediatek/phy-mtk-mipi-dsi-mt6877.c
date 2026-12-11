@@ -46,7 +46,46 @@ static const unsigned int mt6877_impedance_offsets[] = {
 
 struct mt6877_mipitx {
 	u32 impedance[MT6877_MIPITX_LANES][ARRAY_SIZE(mt6877_impedance_offsets)];
+	/* PLL as the bootloader left it, and the last prepare's outcome. */
+	u32 boot_con0, boot_con1;
+	int prepare_ret;
+	unsigned long prepare_rate;
 };
+
+static unsigned long mt6877_mipi_tx_hw_rate(u32 con0, u32 con1)
+{
+	unsigned int posdiv = FIELD_GET(RG_DSI_PLL_POSDIV, con1);
+
+	return (unsigned long)(((u64)con0 * MT6877_MIPITX_REF_HZ) >> (24 + posdiv));
+}
+
+#if IS_ENABLED(CONFIG_DRM_PANEL_AI_ST7785M_M3_LAB)
+/* Lab only (round 5x): the PLL rate actually programmed, against the requested one. */
+static struct mtk_mipi_tx *mt6877_lab_tx;
+
+static ssize_t pll_hw_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct mtk_mipi_tx *mipi_tx = mt6877_lab_tx;
+	const struct mt6877_mipitx *priv = mipi_tx->priv;
+	u32 con0 = readl(mipi_tx->regs + MIPITX_PLL_CON0);
+	u32 con1 = readl(mipi_tx->regs + MIPITX_PLL_CON1);
+
+	return sysfs_emit(buf,
+			  "now:  con0 %08x con1 %08x pwr %08x en %lu posdiv %lu rate %lu Hz\n"
+			  "boot: con0 %08x con1 %08x en %lu posdiv %lu rate %lu Hz\n"
+			  "requested data_rate %u Hz, last prepare %d at %lu Hz\n",
+			  con0, con1, readl(mipi_tx->regs + MIPITX_PLL_PWR),
+			  (unsigned long)!!(con1 & RG_DSI_PLL_EN),
+			  (unsigned long)FIELD_GET(RG_DSI_PLL_POSDIV, con1),
+			  mt6877_mipi_tx_hw_rate(con0, con1),
+			  priv->boot_con0, priv->boot_con1,
+			  (unsigned long)!!(priv->boot_con1 & RG_DSI_PLL_EN),
+			  (unsigned long)FIELD_GET(RG_DSI_PLL_POSDIV, priv->boot_con1),
+			  mt6877_mipi_tx_hw_rate(priv->boot_con0, priv->boot_con1),
+			  mipi_tx->data_rate, priv->prepare_ret, priv->prepare_rate);
+}
+static DEVICE_ATTR_RO(pll_hw);
+#endif
 
 static int mt6877_mipi_tx_init(struct mtk_mipi_tx *mipi_tx)
 {
@@ -68,8 +107,19 @@ static int mt6877_mipi_tx_init(struct mtk_mipi_tx *mipi_tx)
 			priv->impedance[lane][reg] =
 				readl(mipi_tx->regs + lane * MT6877_MIPITX_LANE_STEP +
 				      mt6877_impedance_offsets[reg]);
+	priv->boot_con0 = readl(mipi_tx->regs + MIPITX_PLL_CON0);
+	priv->boot_con1 = readl(mipi_tx->regs + MIPITX_PLL_CON1);
+	dev_info(mipi_tx->dev, "bootloader PLL: con0 %08x con1 %08x (%s, %lu Hz)\n",
+		 priv->boot_con0, priv->boot_con1,
+		 priv->boot_con1 & RG_DSI_PLL_EN ? "on" : "off",
+		 mt6877_mipi_tx_hw_rate(priv->boot_con0, priv->boot_con1));
 
 	mipi_tx->priv = priv;
+#if IS_ENABLED(CONFIG_DRM_PANEL_AI_ST7785M_M3_LAB)
+	mt6877_lab_tx = mipi_tx;
+	if (device_create_file(mipi_tx->dev, &dev_attr_pll_hw))
+		dev_warn(mipi_tx->dev, "lab: pll_hw node not created\n");
+#endif
 	return 0;
 }
 
@@ -124,11 +174,23 @@ static int mt6877_mipi_tx_pll_prepare(struct clk_hw *hw)
 	pcw = div_u64((u64)rate << (posdiv + 24), MT6877_MIPITX_REF_HZ);
 	ctrl = readl(base + MIPITX_PLL_CON1);
 	if (ctrl & RG_DSI_PLL_EN) {
-		if (FIELD_GET(RG_DSI_PLL_POSDIV, ctrl) != posdiv ||
-		    readl(base + MIPITX_PLL_CON0) != pcw)
+		struct mt6877_mipitx *priv = mipi_tx->priv;
+		u32 con0 = readl(base + MIPITX_PLL_CON0);
+
+		priv->prepare_rate = rate;
+		if (FIELD_GET(RG_DSI_PLL_POSDIV, ctrl) != posdiv || con0 != pcw) {
+			dev_warn(mipi_tx->dev,
+				 "PLL left on at %lu Hz (con0 %08x posdiv %lu), want %lu Hz (pcw %08x posdiv %u); keeping it\n",
+				 mt6877_mipi_tx_hw_rate(con0, ctrl), con0,
+				 (unsigned long)FIELD_GET(RG_DSI_PLL_POSDIV, ctrl), rate, pcw, posdiv);
+			priv->prepare_ret = -EBUSY;
 			return -EBUSY;
+		}
+		priv->prepare_ret = 0;
 		return 0;
 	}
+	((struct mt6877_mipitx *)mipi_tx->priv)->prepare_rate = rate;
+	((struct mt6877_mipitx *)mipi_tx->priv)->prepare_ret = 0;
 
 	writel(0, base + MIPITX_PRESERVED);
 	writel(0x00ff12e0, base + MIPITX_PLL_CON4);

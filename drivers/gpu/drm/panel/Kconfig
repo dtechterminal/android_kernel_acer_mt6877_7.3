@@ -1422,4 +1422,12 @@ config DRM_PANEL_AI_ST7785M_M3
 	depends on OF && DRM_MIPI_DSI && GPIOLIB && IIO
 	depends on BACKLIGHT_CLASS_DEVICE
 
+config DRM_PANEL_AI_ST7785M_M3_LAB
+	bool "Acer M3 ST7785M lab panel knobs"
+	depends on DRM_PANEL_AI_ST7785M_M3
+	help
+	  Lab only. Root-writable sysfs nodes on the panel's DSI device to send
+	  raw DCS/generic commands and read panel registers while the display
+	  runs, plus MediaTek DSI register and MIPI TX PLL readouts.
+
 endmenu

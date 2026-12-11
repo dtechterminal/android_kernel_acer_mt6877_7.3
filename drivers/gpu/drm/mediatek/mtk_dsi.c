@@ -730,7 +730,10 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 		goto err_refcount;
 	}
 
-	phy_power_on(dsi->phy);
+	ret = phy_power_on(dsi->phy);
+	if (ret)
+		dev_warn(dev, "MIPI D-PHY power on failed: %d (data rate %u)\n", ret,
+			 dsi->data_rate);
 
 	ret = clk_prepare_enable(dsi->engine_clk);
 	if (ret < 0) {
@@ -1211,6 +1214,47 @@ static const struct mipi_dsi_host_ops mtk_dsi_ops = {
 	.transfer = mtk_dsi_host_transfer,
 };
 
+#if IS_ENABLED(CONFIG_DRM_PANEL_AI_ST7785M_M3_LAB)
+/* Lab only (round 5x): DSI register readout to explain the host frame rate. */
+static ssize_t dsi_regs_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	static const struct { u16 off; const char *name; } regs[] = {
+		{ DSI_START, "START" }, { DSI_INTEN, "INTEN" }, { DSI_INTSTA, "INTSTA" },
+		{ DSI_CON_CTRL, "CON_CTRL" }, { DSI_MODE_CTRL, "MODE_CTRL" },
+		{ DSI_TXRX_CTRL, "TXRX_CTRL" }, { DSI_PSCTRL, "PSCTRL" },
+		{ DSI_VSA_NL, "VSA_NL" }, { DSI_VBP_NL, "VBP_NL" }, { DSI_VFP_NL, "VFP_NL" },
+		{ DSI_VACT_NL, "VACT_NL" }, { DSI_SIZE_CON, "SIZE_CON" },
+		{ DSI_HSA_WC, "HSA_WC" }, { DSI_HBP_WC, "HBP_WC" }, { DSI_HFP_WC, "HFP_WC" },
+		{ DSI_CMDQ_SIZE, "CMDQ_SIZE" }, { DSI_HSTX_CKL_WC, "HSTX_CKL_WC" },
+		{ 0x90, "MEM_CONTI" }, { DSI_PHY_LCCON, "PHY_LCCON" },
+		{ DSI_PHY_LD0CON, "PHY_LD0CON" }, { DSI_PHY_TIMECON0, "TIMECON0" },
+		{ DSI_PHY_TIMECON1, "TIMECON1" }, { DSI_PHY_TIMECON2, "TIMECON2" },
+		{ DSI_PHY_TIMECON3, "TIMECON3" }, { 0x130, "VM_CMD_CON" }, { 0x190, "SHADOW_DBG" },
+		{ 0x200, "CMDQ0" },
+	};
+	struct mtk_dsi *dsi = dev_get_drvdata(dev);
+	struct videomode *vm = &dsi->vm;
+	unsigned int i;
+	int off = 0;
+
+	off += sysfs_emit_at(buf, off,
+			     "refcount %d enabled %d data_rate %u mode_flags %#lx lanes %u\n",
+			     dsi->refcount, dsi->enabled, dsi->data_rate, dsi->mode_flags, dsi->lanes);
+	off += sysfs_emit_at(buf, off,
+			     "vm: pclk %lu h %u/%u/%u/%u v %u/%u/%u/%u (active/fp/sync/bp)\n",
+			     vm->pixelclock, vm->hactive, vm->hfront_porch, vm->hsync_len,
+			     vm->hback_porch, vm->vactive, vm->vfront_porch, vm->vsync_len,
+			     vm->vback_porch);
+	if (!dsi->refcount)
+		return off + sysfs_emit_at(buf, off, "powered off, registers not read\n");
+	for (i = 0; i < ARRAY_SIZE(regs); i++)
+		off += sysfs_emit_at(buf, off, "%03x %-12s %08x\n", regs[i].off, regs[i].name,
+				     readl(dsi->regs + regs[i].off));
+	return off;
+}
+static DEVICE_ATTR_RO(dsi_regs);
+#endif
+
 static int mtk_dsi_probe(struct platform_device *pdev)
 {
 	struct mtk_dsi *dsi;
@@ -1273,6 +1317,10 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 	dsi->bridge.of_node = dev->of_node;
 	dsi->bridge.type = DRM_MODE_CONNECTOR_DSI;
 
+#if IS_ENABLED(CONFIG_DRM_PANEL_AI_ST7785M_M3_LAB)
+	if (device_create_file(dev, &dev_attr_dsi_regs))
+		dev_warn(dev, "lab: dsi_regs node not created\n");
+#endif
 	return 0;
 }
 
