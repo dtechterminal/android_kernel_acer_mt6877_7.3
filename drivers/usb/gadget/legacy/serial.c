@@ -309,6 +309,18 @@ static int __init gserial_init(void)
 				cpu_to_le16(GS_PRODUCT_ID);
 	}
 	strings_dev[STRING_DESCRIPTION_IDX].s = serial_config_driver.label;
+#ifdef CONFIG_M3_DIAG_USB_CONSOLE
+	/*
+	 * Lab: f_acm carries an Interface Association Descriptor, so present a composite
+	 * IAD device (Misc/Common/IAD) that hosts such as macOS configure without a
+	 * device-class CDC driver.
+	 */
+	if (use_acm) {
+		device_desc.bDeviceClass = USB_CLASS_MISC;
+		device_desc.bDeviceSubClass = 0x02;
+		device_desc.bDeviceProtocol = 0x01;
+	}
+#endif
 
 	if (!enable)
 		return 0;

@@ -448,6 +448,7 @@ extern const struct usb_ep_ops mtu3_ep0_ops;
 
 #ifdef CONFIG_M3_LAB_USB_DEVICE
 void m3_lab_usb_start(struct ssusb_mtk *ssusb);
+void m3_lab_force_vbus(struct mtu3 *mtu);
 #endif
 
 #endif

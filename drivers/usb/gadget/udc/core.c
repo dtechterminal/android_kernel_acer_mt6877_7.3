@@ -1950,12 +1950,14 @@ static const struct bus_type gadget_bus_type = {
 	.match = gadget_match_driver,
 };
 
-#ifdef CONFIG_M3_DIAG_USB_CONSOLE
+#if defined(CONFIG_M3_DIAG_USB_CONSOLE) || defined(CONFIG_M3_LAB_USB_DEVICE)
 /*
  * Lab: every 10 s, one kernel log line per UDC and one for the ttyGS0 console, so the
  * log ring shows why a host saw no device. Runs on its own work item, not the ring's.
  */
+#ifdef CONFIG_M3_DIAG_USB_CONSOLE
 #include "../function/u_serial.h"
+#endif
 
 #define M3_UDC_PERIOD	(10 * HZ)
 
@@ -1981,7 +1983,9 @@ static void m3_udc_log(struct work_struct *work)
 	mutex_unlock(&udc_lock);
 	if (!n)
 		pr_info("m3_udc: no UDC registered\n");
+#ifdef CONFIG_M3_DIAG_USB_CONSOLE
 	gserial_console_diag();
+#endif
 	queue_delayed_work(system_dfl_wq, &m3_udc_work, M3_UDC_PERIOD);
 }
 

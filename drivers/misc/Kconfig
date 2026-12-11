@@ -659,17 +659,16 @@ config M3_DIAG_USB_CONSOLE
 	  Never enable this in a release image.
 
 config M3_LAB_USB_DEVICE
-	bool "Acer M3 lab USB device-mode connect stages"
+	bool "Acer M3 lab USB device-mode connect settings"
 	depends on USB_MTU3=y && (USB_MTU3_GADGET || USB_MTU3_DUAL_ROLE) && PHY_MTK_TPHY
 	help
 	  Lab-only, for a peripheral-only usb0 (dr_mode = "peripheral").
-	  From mtu3.m3_lab_start seconds of uptime, every mtu3.m3_lab_period
-	  seconds, applies one more of the stock 4.19 device-mode connect
-	  settings (MAC force VBUS, U2 PHY forced session, DP/DM released from
-	  BC1.2, high-speed only), with a D+ disconnect/reconnect after each,
-	  and logs IPPC, MAC, U2 PHY and MT6360 BC1.2 state ("m3_usb:") so the
-	  log shows which stage let a host enumerate the gadget.
-	  Never enable this in a release image.
+	  Applies the stock 4.19 device-mode settings before the first D+
+	  pull-up: "mediatek,force-vbus" (MAC VBUS forced on at every gadget
+	  start) and, unless mtu3.m3_lab_phy_session=0, the U2 PHY session
+	  forced valid at probe. Logs IPPC, MAC, U2 PHY and MT6360 BC1.2
+	  state ("m3_usb:") at probe and every 10 s, plus the UDC core's
+	  "m3_udc:" lines. Never enable this in a release image.
 
 source "drivers/misc/mtk_mddp/Kconfig"
 endmenu
