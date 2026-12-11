@@ -20,6 +20,7 @@
 #include <linux/ktime.h>
 #include <linux/spinlock.h>
 #include <linux/sysfs.h>
+#include <linux/wait.h>
 #include <linux/workqueue.h>
 
 #include "drm_client_internal.h"
@@ -38,6 +39,8 @@ static int te_irq = -ENODEV;
 static bool te_storm;
 static struct gpio_desc *te_desc;
 static unsigned int te_tries;
+/* The boot client's frame thread waits here for the next edge. */
+static DECLARE_WAIT_QUEUE_HEAD(te_wq);
 
 static irqreturn_t te_handler(int irq, void *data)
 {
@@ -61,7 +64,24 @@ static irqreturn_t te_handler(int irq, void *data)
 		disable_irq_nosync(irq);
 	}
 	spin_unlock_irqrestore(&te_lock, flags);
+	wake_up(&te_wq);
 	return IRQ_HANDLED;
+}
+
+/*
+ * Wait up to @ms for the next TE rising edge, so a frame is written while
+ * the panel is between scans. False at once if TE is not armed (yet) or the
+ * storm guard turned it off; the caller then paces on its own timer.
+ */
+bool dtt_boot_te_wait(unsigned int ms)
+{
+	unsigned long start;
+
+	if (READ_ONCE(te_irq) < 0 || READ_ONCE(te_storm))
+		return false;
+	start = READ_ONCE(te_count);
+	return wait_event_timeout(te_wq, READ_ONCE(te_count) != start,
+				  msecs_to_jiffies(ms)) > 0;
 }
 
 static void te_arm(struct work_struct *work);

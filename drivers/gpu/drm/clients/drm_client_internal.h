@@ -25,6 +25,7 @@ static inline void drm_log_register(struct drm_device *dev) {}
 #ifdef CONFIG_DRM_CLIENT_DTT_BOOT_TE_PROBE
 struct kobject;
 int dtt_boot_te_probe_init(struct kobject *kobj);
+bool dtt_boot_te_wait(unsigned int ms);
 #endif
 
 #ifdef CONFIG_DRM_CLIENT_DTT_BOOT

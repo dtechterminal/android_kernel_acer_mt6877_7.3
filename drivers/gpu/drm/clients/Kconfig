@@ -91,6 +91,7 @@ config DRM_CLIENT_DTT_BOOT
 	depends on DRM_CLIENT_SELECTION=y
 	select DRM_CLIENT
 	select DRM_CLIENT_SETUP
+	select ZLIB_INFLATE
 	help
 	  Shows the DTT (D70) splash with a boot progress bar on the first
 	  240x320 panel from the first kernel modeset, advances the bar on
