@@ -12,7 +12,12 @@
  *  - Bar rect in panel coordinates (240 x 320 portrait raw): x 169..171,
  *    y 85..234 (3 x 150). It is the shell's landscape bar (85, 169, 150 x 3)
  *    through LK's 270-degree mapping, so it fills from panel y 234 upwards.
- *    Track #1c1e21, fill #4797ff, page #131416.
+ *    Track #1c1e21, fill #4797ff. Only these 3 x 150 pixels differ from
+ *    the splash (#000000 around the bar in logo.img 7c3ed656).
+ *  - The splash is an embedded copy of logo.img entry 0 (LK's own pixels on
+ *    a locked unit). It is redrawn rather than read back from LK's
+ *    framebuffer because on an unlocked unit LK's last frame is the
+ *    orange-state warning, not the logo.
  *  - Fill length in pixels for progress p (integer percent):
  *    (p * 150 + 50) / 100.
  *  - progress (0..100) and stage are read-only (0444); writing 1 to
