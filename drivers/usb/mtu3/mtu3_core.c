@@ -1066,3 +1066,229 @@ int ssusb_gadget_resume(struct ssusb_mtk *ssusb, pm_message_t msg)
 
 	return 0;
 }
+
+#ifdef CONFIG_M3_LAB_USB_DEVICE
+/*
+ * Lab only (round 5g): device-mode connect fixes from the stock 4.19 MediaTek stack,
+ * applied as cumulative stages at fixed uptimes so the log shows which one let a host
+ * see the gadget. Before and after each stage, and every 10 s, one "m3_usb:" line
+ * dumps the IPPC, MAC, U2 PHY and MT6360 BC1.2 state.
+ *   1 mac-vbus:  "mediatek,force-vbus" as stock ssusb_set_force_vbus(): U2 port
+ *                OTG_SEL off, U3D_MISC_CTRL VBUS_FRC_EN | VBUS_ON.
+ *   2 phy-session: U2 PHY DTM1 forced VBUSVALID/AVALID/BVALID/IDDIG on and SESSEND off,
+ *                as stock phy_init_soc()/phy_recover().
+ *   3 dpdm:      DP/DM back to the SoC transceiver: BC11_SW_EN, CHGDT_EN, UART/GPIO
+ *                modes and DTM0 forced line states off; MT6360 USBCHGEN off (BC1.2).
+ *   4 high-speed: USB3 off, HS only (no SS link attempt through the FUSB340 SS mux).
+ * Each stage pulls D+ down and up again so the host sees a fresh attach.
+ * mtu3.m3_lab_start=<s> (first stage, default 20) and mtu3.m3_lab_period=<s> (default 15);
+ * m3_lab_start=0 applies all stages before the first log line.
+ */
+#include <linux/of_platform.h>
+#include <linux/phy/phy.h>
+#include <linux/pm_runtime.h>
+#include <linux/regmap.h>
+
+static unsigned int m3_lab_start = 20;
+module_param(m3_lab_start, uint, 0444);
+static unsigned int m3_lab_period = 15;
+module_param(m3_lab_period, uint, 0444);
+
+#define M3_U2_ACR4	0x020
+#define M3_U2_ACR6	0x018
+#define M3_U2_DTM0	0x068
+#define M3_U2_DTM1	0x06c
+#define M3_U2_DMON1	0x074
+#define M3_U2_BC12C	0x080
+#define M3_MT6360_DEVICE_TYPE	0x322
+#define M3_MT6360_USBCHGEN	BIT(7)
+
+static struct ssusb_mtk *m3_ssusb;
+static void __iomem *m3_u2com;
+static struct regmap *m3_pmu;
+static unsigned int m3_stage, m3_stage_at;
+static void m3_lab_tick(struct work_struct *work);
+static DECLARE_DELAYED_WORK(m3_lab_work, m3_lab_tick);
+
+static const char *const m3_stage_names[] = {
+	"none", "mac-vbus", "phy-session", "dpdm", "high-speed",
+};
+
+static void m3_lab_dump(const char *why)
+{
+	struct ssusb_mtk *ssusb = m3_ssusb;
+	struct mtu3 *mtu = ssusb->u3d;
+	void __iomem *ib = ssusb->ippc_base, *mb = mtu->mac_base;
+	unsigned int dt = 0;
+	unsigned long flags;
+	bool active;
+	u32 dm = 0;
+	int rpm;
+
+	rpm = pm_runtime_get_if_active(ssusb->dev);
+	if (rpm <= 0) {
+		pr_info("m3_usb: %s stage=%u(%s) mtu3 not runtime-active (%d), registers skipped\n",
+			why, m3_stage, m3_stage_names[m3_stage], rpm);
+		goto pmu;
+	}
+	if (m3_u2com)
+		dm = readl(m3_u2com + M3_U2_DMON1);
+	pr_info("m3_usb: %s stage=%u(%s) ippc u2ctl=%08x u3ctl=%08x otg_sts=%08x(vbus_valid=%u) pw_sts1=%08x pw_sts2=%08x\n",
+		why, m3_stage, m3_stage_names[m3_stage],
+		mtu3_readl(ib, SSUSB_U2_CTRL(0)), mtu3_readl(ib, SSUSB_U3_CTRL(0)),
+		mtu3_readl(ib, U3D_SSUSB_OTG_STS),
+		!!(mtu3_readl(ib, U3D_SSUSB_OTG_STS) & SSUSB_VBUS_VALID),
+		mtu3_readl(ib, U3D_SSUSB_IP_PW_STS1), mtu3_readl(ib, U3D_SSUSB_IP_PW_STS2));
+	if (m3_u2com)
+		pr_info("m3_usb: %s phy acr4=%08x acr6=%08x dtm0=%08x dtm1=%08x bc12c=%08x dmon1=%08x linestate=%u vbusvalid=%u avalid=%u bvalid=%u sessend=%u iddig=%u\n",
+			why, readl(m3_u2com + M3_U2_ACR4), readl(m3_u2com + M3_U2_ACR6),
+			readl(m3_u2com + M3_U2_DTM0), readl(m3_u2com + M3_U2_DTM1),
+			readl(m3_u2com + M3_U2_BC12C), dm, (dm >> 22) & 3,
+			!!(dm & BIT(26)), !!(dm & BIT(24)), !!(dm & BIT(28)),
+			!!(dm & BIT(25)), !!(dm & BIT(27)));
+	spin_lock_irqsave(&mtu->lock, flags);
+	active = mtu->is_active;
+	if (active)
+		pr_info("m3_usb: %s mac misc=%08x power=%08x devctl=%08x usb3cfg=%08x ltssm=%08x u2opstate=%08x is_active=1 softconnect=%u speed=%s state=%s\n",
+			why, mtu3_readl(mb, U3D_MISC_CTRL), mtu3_readl(mb, U3D_POWER_MANAGEMENT),
+			mtu3_readl(mb, U3D_DEVICE_CONTROL),
+			mtu->u3_capable ? mtu3_readl(mb, U3D_USB3_CONFIG) : 0,
+			mtu->u3_capable ? mtu3_readl(mb, U3D_LINK_STATE_MACHINE) : 0,
+			mtu3_readl(mb, U3D_USB20_OPSTATE), mtu->softconnect,
+			usb_speed_string(mtu->g.speed), usb_state_string(mtu->g.state));
+	spin_unlock_irqrestore(&mtu->lock, flags);
+	if (!active)
+		pr_info("m3_usb: %s mac off (is_active=0, no gadget started) softconnect=%u\n",
+			why, mtu->softconnect);
+	pm_runtime_put(ssusb->dev);
+pmu:
+	if (m3_pmu && !regmap_read(m3_pmu, M3_MT6360_DEVICE_TYPE, &dt))
+		pr_info("m3_usb: %s mt6360 device_type=%02x usbchgen=%u\n",
+			why, dt, !!(dt & M3_MT6360_USBCHGEN));
+}
+
+/* Pull D+ down, apply one stage, pull D+ up again (only if the gadget wants it). */
+static void m3_lab_apply(unsigned int stage)
+{
+	struct ssusb_mtk *ssusb = m3_ssusb;
+	struct mtu3 *mtu = ssusb->u3d;
+	void __iomem *ib = ssusb->ippc_base, *mb = mtu->mac_base;
+	unsigned long flags;
+	bool on;
+
+	if (pm_runtime_get_if_active(ssusb->dev) <= 0) {
+		pr_info("m3_usb: stage %u(%s) skipped: mtu3 not runtime-active\n",
+			stage, m3_stage_names[stage]);
+		return;
+	}
+	spin_lock_irqsave(&mtu->lock, flags);
+	on = mtu->is_active && mtu->softconnect;
+	if (on)
+		mtu3_dev_on_off(mtu, 0);
+	spin_unlock_irqrestore(&mtu->lock, flags);
+	msleep(100);
+
+	spin_lock_irqsave(&mtu->lock, flags);
+	switch (stage) {
+	case 1:
+		mtu3_clrbits(ib, SSUSB_U2_CTRL(0), SSUSB_U2_PORT_OTG_SEL);
+		if (mtu->is_active)
+			mtu3_setbits(mb, U3D_MISC_CTRL, VBUS_FRC_EN | VBUS_ON);
+		break;
+	case 2:
+		if (m3_u2com) {
+			u32 v = readl(m3_u2com + M3_U2_DTM1);
+
+			v |= BIT(13) | BIT(12) | BIT(11) | BIT(10) | BIT(9);	/* FORCE_VBUSVALID/SESSEND/BVALID/AVALID/IDDIG */
+			v |= BIT(5) | BIT(3) | BIT(2) | BIT(1);	/* RG_VBUSVALID/BVALID/AVALID/IDDIG (device) */
+			v &= ~BIT(4);					/* RG_SESSEND */
+			writel(v, m3_u2com + M3_U2_DTM1);
+		}
+		break;
+	case 3:
+		if (m3_u2com) {
+			writel(readl(m3_u2com + M3_U2_ACR6) & ~BIT(23), m3_u2com + M3_U2_ACR6);	/* BC11_SW_EN */
+			writel(readl(m3_u2com + M3_U2_BC12C) & ~BIT(0), m3_u2com + M3_U2_BC12C);	/* CHGDT_EN */
+			writel(readl(m3_u2com + M3_U2_ACR4) & ~(BIT(9) | BIT(8)), m3_u2com + M3_U2_ACR4);	/* GPIO */
+			/* UART_EN, forced DATAIN/DM/DP pulldown/XCVRSEL/SUSPENDM/TERMSEL and their values */
+			writel(readl(m3_u2com + M3_U2_DTM0) &
+			       ~(BIT(26) | BIT(23) | BIT(21) | BIT(20) | BIT(19) | BIT(18) | BIT(17) |
+				 GENMASK(13, 10) | BIT(7) | BIT(6) | GENMASK(5, 4) | BIT(2) |
+				 GENMASK(31, 30)), m3_u2com + M3_U2_DTM0);
+			writel(readl(m3_u2com + M3_U2_DTM1) & ~BIT(16), m3_u2com + M3_U2_DTM1);	/* RG_UART_EN */
+		}
+		break;
+	case 4:
+		if (mtu->is_active)
+			mtu3_set_speed(mtu, USB_SPEED_HIGH);
+		else
+			mtu->max_speed = USB_SPEED_HIGH;
+		break;
+	}
+	spin_unlock_irqrestore(&mtu->lock, flags);
+	/* MT6360 BC1.2 off (regmap may sleep, so outside the spinlock). */
+	if (stage == 3 && m3_pmu)
+		regmap_update_bits(m3_pmu, M3_MT6360_DEVICE_TYPE, M3_MT6360_USBCHGEN, 0);
+	msleep(10);
+
+	spin_lock_irqsave(&mtu->lock, flags);
+	if (mtu->is_active && mtu->softconnect)
+		mtu3_dev_on_off(mtu, 1);
+	spin_unlock_irqrestore(&mtu->lock, flags);
+	pm_runtime_put(ssusb->dev);
+	pr_info("m3_usb: stage %u(%s) applied%s\n", stage, m3_stage_names[stage],
+		on ? ", D+ cycled" : "");
+}
+
+static void m3_lab_tick(struct work_struct *work)
+{
+	unsigned int now = ktime_get_boottime_seconds();
+	char why[24];
+
+	while (m3_stage < 4 &&
+	       (!m3_lab_start || now >= m3_lab_start + m3_stage * m3_lab_period)) {
+		snprintf(why, sizeof(why), "pre%u t=%u", m3_stage + 1, now);
+		m3_lab_dump(why);
+		m3_lab_apply(m3_stage + 1);
+		m3_stage++;
+		m3_stage_at = now;
+		if (m3_lab_start)
+			break;	/* one stage per tick when staged */
+	}
+	if (now == m3_stage_at || now == m3_stage_at + 1 || now == m3_stage_at + 3 ||
+	    !(now % 10)) {
+		snprintf(why, sizeof(why), "t=%u", now);
+		m3_lab_dump(why);
+	}
+	queue_delayed_work(system_dfl_wq, &m3_lab_work, HZ);
+}
+
+void m3_lab_usb_start(struct ssusb_mtk *ssusb)
+{
+	struct device_node *np;
+	struct platform_device *pdev;
+
+	if (m3_ssusb || !ssusb->u3d)
+		return;
+	m3_ssusb = ssusb;
+	np = ssusb->num_phys ? ssusb->phys[0]->dev.of_node : NULL;
+	if (np) {
+		void __iomem *base = of_iomap(np, 0);
+
+		if (base)
+			m3_u2com = base + 0x300;
+	}
+	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6360-chg");
+	pdev = np ? of_find_device_by_node(np) : NULL;
+	if (pdev && pdev->dev.parent)
+		m3_pmu = dev_get_regmap(pdev->dev.parent, NULL);
+	if (pdev)
+		put_device(&pdev->dev);
+	of_node_put(np);
+	m3_stage_at = UINT_MAX - 4;
+	pr_info("m3_usb: lab staging, first stage at %u s, every %u s; u2 phy %s, mt6360 %s\n",
+		m3_lab_start, m3_lab_period, m3_u2com ? "mapped" : "NOT mapped",
+		m3_pmu ? "found" : "not found");
+	queue_delayed_work(system_dfl_wq, &m3_lab_work, 0);
+}
+#endif

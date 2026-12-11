@@ -446,4 +446,8 @@ void mtu3_gadget_disconnect(struct mtu3 *mtu);
 irqreturn_t mtu3_ep0_isr(struct mtu3 *mtu);
 extern const struct usb_ep_ops mtu3_ep0_ops;
 
+#ifdef CONFIG_M3_LAB_USB_DEVICE
+void m3_lab_usb_start(struct ssusb_mtk *ssusb);
+#endif
+
 #endif
