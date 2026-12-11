@@ -15,14 +15,27 @@
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/thermal.h>
+#include <linux/workqueue.h>
 
 #define MT6359P_FGADC_CON1	0x0d0a
+#define MT6359P_FG_CAR_CON0	0x0d16
+#define MT6359P_FG_NCAR_CON0	0x0d24
 #define MT6359P_FG_CURRENT_OUT	0x0d8a
 #define MT6359P_BATON		0x0e0a
 #define MT6359P_FG_LATCHED	BIT(15)
 #define MT6359P_FG_CLEAR	BIT(3)
 #define MT6359P_FG_READ		BIT(0)
 #define MT6359P_BAT_ABSENT	BIT(1)
+
+/* JEITA T0 and T4 from the stock charger node, in 0.1 degC. */
+#define MT6359P_COLD_DC		0
+#define MT6359P_HOT_DC		500
+#define MT6359P_OVERVOLTAGE_UV	4500000
+/* Sample the coulomb counters this often (deferrable, never wakes the CPU). */
+#define MT6359P_ACCOUNT_PERIOD	(15 * 60 * HZ)
+/* Capacity learning: two resting points at least this far apart in SOC. */
+#define MT6359P_LEARN_SPAN	40
+#define MT6359P_LEARN_MAX_UA	500000
 
 struct mt6359p_gauge {
 	struct power_supply_desc desc;
@@ -35,14 +48,66 @@ struct mt6359p_gauge {
 	u32 shunt_uohm;
 	u32 ntc_pullup_ohms;
 	u32 ntc_comp_uohm;
+	struct power_supply *psy;
+	/* Stock GM3.0 profile capacity at 25 degC, 0 when unknown. */
+	int design_uah;
+
+	/* Discharge accounting for cycle_count; see discharged_uah. */
+	struct mutex account_lock;
+	struct delayed_work account_work;
+	bool sampled;
+	bool restored;
+	s64 last_car;
+	s64 last_ncar;
+	u64 boot_discharged_uah;
+	u64 base_discharged_uah;
+
+	/* Learned full-charge capacity, 0 until learned or restored. */
+	bool anchored;
+	bool full_restored;
+	int anchor_soc;
+	s64 anchor_car;
+	int full_uah;
 };
 
-static int mt6359p_read_current(struct mt6359p_gauge *gauge, int *current_ua)
+struct mt6359p_counters {
+	int current_ua;
+	s64 car_uah;
+	s64 ncar_uah;
+};
+
+/* One's complement 16-bit current. A 5 mOhm shunt gives 610.352 uA per count. */
+static int mt6359p_current_ua(struct mt6359p_gauge *gauge, unsigned int data)
+{
+	s32 counts = data & GENMASK(15, 0);
+
+	if (counts & BIT(15))
+		counts -= 0xffff;
+	return div_s64((s64)counts * 610352 * 5000, gauge->shunt_uohm * 1000);
+}
+
+/*
+ * The 32-bit coulomb counters are sign and magnitude around 0x7fffffff, as
+ * the stock mt6359_gauge.c fgauge_get_coulomb() decodes them. One count is
+ * 0.085 uAh with a 5 mOhm shunt.
+ */
+static s64 mt6359p_counter_uah(struct mt6359p_gauge *gauge, unsigned int lo,
+			       unsigned int hi)
+{
+	u32 magnitude = (lo & GENMASK(15, 0)) | (hi & GENMASK(14, 0)) << 16;
+	s64 counts = magnitude;
+
+	if (hi & BIT(15))
+		counts = -(s64)(0x7fffffff - magnitude);
+	return div_s64(counts * 85 * 5000, 1000LL * gauge->shunt_uohm);
+}
+
+static int mt6359p_read_counters(struct mt6359p_gauge *gauge,
+				 struct mt6359p_counters *out, bool coulombs)
 {
 	struct regmap *map = gauge->regmap;
-	unsigned int data, status;
+	unsigned int data, status, car[2] = {}, ncar[2] = {};
 	int ret, clear_ret, release_ret;
-	s32 counts;
 
 	mutex_lock(&gauge->latch_lock);
 	ret = regmap_update_bits(map, MT6359P_FGADC_CON1,
@@ -54,6 +119,9 @@ static int mt6359p_read_current(struct mt6359p_gauge *gauge, int *current_ua)
 				       status & MT6359P_FG_LATCHED, 100, 20000);
 	if (!ret)
 		ret = regmap_read(map, MT6359P_FG_CURRENT_OUT, &data);
+	if (!ret && coulombs)
+		ret = regmap_bulk_read(map, MT6359P_FG_CAR_CON0, car, 2) ?:
+		      regmap_bulk_read(map, MT6359P_FG_NCAR_CON0, ncar, 2);
 
 	clear_ret = regmap_update_bits(map, MT6359P_FGADC_CON1,
 				       MT6359P_FG_CLEAR | MT6359P_FG_READ,
@@ -70,16 +138,122 @@ static int mt6359p_read_current(struct mt6359p_gauge *gauge, int *current_ua)
 	if (ret)
 		goto unlock;
 
-	/* One's complement. A 5 mΩ shunt gives 610.352 µA per count. */
-	counts = data & GENMASK(15, 0);
-	if (counts & BIT(15))
-		counts -= 0xffff;
-	*current_ua = div_s64((s64)counts * 610352 * 5000,
-			      gauge->shunt_uohm * 1000);
+	out->current_ua = mt6359p_current_ua(gauge, data);
+	if (coulombs) {
+		out->car_uah = mt6359p_counter_uah(gauge, car[0], car[1]);
+		out->ncar_uah = mt6359p_counter_uah(gauge, ncar[0], ncar[1]);
+	}
 
 unlock:
 	mutex_unlock(&gauge->latch_lock);
 	return ret;
+}
+
+static int mt6359p_read_current(struct mt6359p_gauge *gauge, int *current_ua)
+{
+	struct mt6359p_counters counters;
+	int ret = mt6359p_read_counters(gauge, &counters, false);
+
+	if (!ret)
+		*current_ua = counters.current_ua;
+	return ret;
+}
+
+static int mt6359p_read_capacity(struct mt6359p_gauge *gauge,
+				struct power_supply_battery_info *info, int *capacity);
+
+/*
+ * Learn the full-charge capacity from coulomb-counter movement between two
+ * near-rest points whose OCV-based SOC differs by MT6359P_LEARN_SPAN or more:
+ * full = |delta CAR| * 100 / |delta SOC|. Estimates outside 50..120 % of the
+ * design capacity are dropped; accepted ones are averaged 3:1 into the old
+ * value. Called with account_lock held.
+ */
+static void mt6359p_learn(struct mt6359p_gauge *gauge, int soc, s64 car_uah)
+{
+	int span;
+	s64 moved, estimate;
+
+	if (!gauge->anchored) {
+		gauge->anchor_soc = soc;
+		gauge->anchor_car = car_uah;
+		gauge->anchored = true;
+		return;
+	}
+	span = gauge->anchor_soc - soc;
+	if (abs(span) < MT6359P_LEARN_SPAN)
+		return;
+	moved = gauge->anchor_car - car_uah;
+	gauge->anchor_soc = soc;
+	gauge->anchor_car = car_uah;
+	if ((span > 0) != (moved > 0))
+		return;
+	estimate = div_s64(abs(moved) * 100, abs(span));
+	if (estimate < gauge->design_uah / 2 ||
+	    estimate > (s64)gauge->design_uah * 6 / 5)
+		return;
+	gauge->full_uah = gauge->full_uah ?
+		(int)div_s64(3LL * gauge->full_uah + estimate, 4) : (int)estimate;
+	dev_info(gauge->dev, "learned full charge %lld uAh (%d%% span), now %d uAh\n",
+		 estimate, abs(span), gauge->full_uah);
+}
+
+/*
+ * Charge taken out of the battery since the gauge driver started. NCAR is
+ * the PMIC's discharge-only counter; the stock kernel instead summed every
+ * fall of CAR between samples (fg_sw_bat_cycle_accu). Take the larger of the
+ * two per interval, so a stopped NCAR still counts. A counter that went
+ * backwards was reset or wrapped: count from its new value.
+ */
+static void mt6359p_account(struct mt6359p_gauge *gauge)
+{
+	struct mt6359p_counters now;
+	s64 ncar_delta, car_delta;
+	int soc = -1;
+
+	if (mt6359p_read_counters(gauge, &now, true))
+		return;
+	if (gauge->psy && gauge->design_uah &&
+	    abs(now.current_ua) <= MT6359P_LEARN_MAX_UA &&
+	    mt6359p_read_capacity(gauge, gauge->psy->battery_info, &soc))
+		soc = -1;
+
+	mutex_lock(&gauge->account_lock);
+	if (soc >= 0)
+		mt6359p_learn(gauge, soc, now.car_uah);
+	if (gauge->sampled) {
+		s64 ncar = abs(now.ncar_uah), last = abs(gauge->last_ncar);
+
+		ncar_delta = ncar >= last ? ncar - last : ncar;
+		car_delta = gauge->last_car - now.car_uah;
+		gauge->boot_discharged_uah += max3(ncar_delta, car_delta, 0LL);
+	}
+	gauge->last_car = now.car_uah;
+	gauge->last_ncar = now.ncar_uah;
+	gauge->sampled = true;
+	mutex_unlock(&gauge->account_lock);
+}
+
+static u64 mt6359p_discharged_uah(struct mt6359p_gauge *gauge)
+{
+	u64 total;
+
+	mt6359p_account(gauge);
+	mutex_lock(&gauge->account_lock);
+	total = gauge->base_discharged_uah + gauge->boot_discharged_uah;
+	mutex_unlock(&gauge->account_lock);
+	return total;
+}
+
+static void mt6359p_account_work(struct work_struct *work)
+{
+	struct mt6359p_gauge *gauge = container_of(to_delayed_work(work),
+						   struct mt6359p_gauge,
+						   account_work);
+
+	mt6359p_account(gauge);
+	queue_delayed_work(system_power_efficient_wq, &gauge->account_work,
+			   MT6359P_ACCOUNT_PERIOD);
 }
 
 static int mt6359p_read_voltage(struct mt6359p_gauge *gauge, int *voltage_uv)
@@ -177,6 +351,25 @@ static int mt6359p_read_capacity(struct mt6359p_gauge *gauge,
 	return 0;
 }
 
+static int mt6359p_read_health(struct mt6359p_gauge *gauge, int *health)
+{
+	int temp, voltage;
+
+	if (mt6359p_read_temp(gauge, &temp) || mt6359p_read_voltage(gauge, &voltage)) {
+		*health = POWER_SUPPLY_HEALTH_UNKNOWN;
+		return 0;
+	}
+	if (temp < MT6359P_COLD_DC)
+		*health = POWER_SUPPLY_HEALTH_COLD;
+	else if (temp > MT6359P_HOT_DC)
+		*health = POWER_SUPPLY_HEALTH_OVERHEAT;
+	else if (voltage > MT6359P_OVERVOLTAGE_UV)
+		*health = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
+	else
+		*health = POWER_SUPPLY_HEALTH_GOOD;
+	return 0;
+}
+
 static int mt6359p_gauge_get_property(struct power_supply *psy,
 				      enum power_supply_property prop,
 				      union power_supply_propval *val)
@@ -203,6 +396,35 @@ static int mt6359p_gauge_get_property(struct power_supply *psy,
 		return mt6359p_read_temp(gauge, &val->intval);
 	case POWER_SUPPLY_PROP_CAPACITY:
 		return mt6359p_read_capacity(gauge, psy->battery_info, &val->intval);
+	case POWER_SUPPLY_PROP_HEALTH:
+		return mt6359p_read_health(gauge, &val->intval);
+	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+		if (!gauge->design_uah)
+			return -ENODATA;
+		val->intval = gauge->design_uah;
+		return 0;
+	case POWER_SUPPLY_PROP_CHARGE_FULL:
+		val->intval = READ_ONCE(gauge->full_uah);
+		return val->intval ? 0 : -ENODATA;
+	case POWER_SUPPLY_PROP_CHARGE_NOW: {
+		int full = READ_ONCE(gauge->full_uah) ?: gauge->design_uah;
+		int soc;
+
+		if (!full)
+			return -ENODATA;
+		ret = mt6359p_read_capacity(gauge, psy->battery_info, &soc);
+		if (ret)
+			return ret;
+		val->intval = div_s64((s64)full * soc, 100);
+		return 0;
+	}
+	case POWER_SUPPLY_PROP_CYCLE_COUNT:
+		/* Whole cycles only after the saved total has been restored. */
+		if (!gauge->design_uah || !READ_ONCE(gauge->restored))
+			return -ENODATA;
+		val->intval = div64_u64(mt6359p_discharged_uah(gauge),
+					gauge->design_uah);
+		return 0;
 	case POWER_SUPPLY_PROP_STATUS:
 		charger = power_supply_get_by_reference(dev_fwnode(gauge->dev),
 							"mediatek,charger-supply");
@@ -224,6 +446,11 @@ static enum power_supply_property mt6359p_gauge_properties[] = {
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_TEMP,
 	POWER_SUPPLY_PROP_CAPACITY,
+	POWER_SUPPLY_PROP_HEALTH,
+	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
+	POWER_SUPPLY_PROP_CHARGE_FULL,
+	POWER_SUPPLY_PROP_CHARGE_NOW,
+	POWER_SUPPLY_PROP_CYCLE_COUNT,
 };
 
 /*
@@ -251,8 +478,91 @@ static ssize_t charging_policy_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(charging_policy);
 
+/*
+ * Lifetime charge taken out of the pack, in uAh. The PMIC counters do not
+ * survive a power-off and the stock store (nvcfg/fg/old_fg_data) is an NV
+ * partition, so userspace saves this value and writes it back once per
+ * boot; later writes fail with EBUSY. cycle_count stays absent until then.
+ */
+static ssize_t discharged_uah_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct mt6359p_gauge *gauge = power_supply_get_drvdata(to_power_supply(dev));
+
+	return sysfs_emit(buf, "%llu\n", mt6359p_discharged_uah(gauge));
+}
+
+static ssize_t discharged_uah_store(struct device *dev,
+				    struct device_attribute *attr,
+				    const char *buf, size_t count)
+{
+	struct power_supply *psy = to_power_supply(dev);
+	struct mt6359p_gauge *gauge = power_supply_get_drvdata(psy);
+	u64 value;
+	int ret = kstrtou64(buf, 10, &value);
+
+	if (ret)
+		return ret;
+	mutex_lock(&gauge->account_lock);
+	if (gauge->restored) {
+		ret = -EBUSY;
+	} else {
+		gauge->base_discharged_uah = value;
+		WRITE_ONCE(gauge->restored, true);
+	}
+	mutex_unlock(&gauge->account_lock);
+	if (ret)
+		return ret;
+	power_supply_changed(psy);
+	return count;
+}
+static DEVICE_ATTR_RW(discharged_uah);
+
+/*
+ * Learned full-charge capacity in uAh (0 = not learned yet). Userspace
+ * saves it and writes it back once per boot, like discharged_uah; a write
+ * after a value was learned or restored fails with EBUSY.
+ */
+static ssize_t learned_full_uah_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct mt6359p_gauge *gauge = power_supply_get_drvdata(to_power_supply(dev));
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(gauge->full_uah));
+}
+
+static ssize_t learned_full_uah_store(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct power_supply *psy = to_power_supply(dev);
+	struct mt6359p_gauge *gauge = power_supply_get_drvdata(psy);
+	int value, ret = kstrtoint(buf, 10, &value);
+
+	if (ret)
+		return ret;
+	if (value && (value < gauge->design_uah / 2 ||
+		      value > (s64)gauge->design_uah * 6 / 5))
+		return -ERANGE;
+	mutex_lock(&gauge->account_lock);
+	if (gauge->full_restored || gauge->full_uah) {
+		ret = -EBUSY;
+	} else {
+		WRITE_ONCE(gauge->full_uah, value);
+		gauge->full_restored = true;
+	}
+	mutex_unlock(&gauge->account_lock);
+	if (ret)
+		return ret;
+	power_supply_changed(psy);
+	return count;
+}
+static DEVICE_ATTR_RW(learned_full_uah);
+
 static struct attribute *mt6359p_gauge_attrs[] = {
 	&dev_attr_charging_policy.attr,
+	&dev_attr_discharged_uah.attr,
+	&dev_attr_learned_full_uah.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(mt6359p_gauge);
@@ -280,6 +590,55 @@ static const struct thermal_zone_device_ops mt6359p_gauge_zone_ops = {
 	.get_temp = mt6359p_gauge_zone_get_temp,
 };
 
+/*
+ * The pack's capacity as the stock GM3.0 profile states it: the last row of
+ * the 25 degC table (mediatek,bat_gm30 battery0_profile_tN, columns mAh x10,
+ * 0.1 mV, resistance). The stock header's g_Q_MAX (2946 mAh) is MediaTek's
+ * reference battery, not this pack, and the board DT does not override it.
+ */
+static int mt6359p_profile_design_uah(struct device *dev)
+{
+	struct device_node *np __free(device_node) =
+		of_find_compatible_node(NULL, NULL, "mediatek,bat_gm30");
+	char name[32];
+	u32 temp, rows, cols, mah10;
+	int i;
+
+	if (!np)
+		return 0;
+	for (i = 0; i < 10; i++) {
+		snprintf(name, sizeof(name), "TEMPERATURE_T%d", i);
+		if (of_property_read_u32(np, name, &temp))
+			return 0;
+		if (temp == 25)
+			break;
+	}
+	if (i == 10)
+		return 0;
+	snprintf(name, sizeof(name), "battery0_profile_t%d_num", i);
+	if (of_property_read_u32(np, name, &rows) || !rows)
+		return 0;
+	snprintf(name, sizeof(name), "battery0_profile_t%d_col", i);
+	if (of_property_read_u32(np, name, &cols) || cols < 2)
+		return 0;
+	snprintf(name, sizeof(name), "battery0_profile_t%d", i);
+	if (of_property_read_u32_index(np, name, (rows - 1) * cols, &mah10))
+		return 0;
+	if (mah10 < 5000 || mah10 > 200000) {
+		dev_warn(dev, "ignoring stock profile capacity %u.%u mAh\n",
+			 mah10 / 10, mah10 % 10);
+		return 0;
+	}
+	return mah10 * 100;
+}
+
+static void mt6359p_cancel_account(void *data)
+{
+	struct mt6359p_gauge *gauge = data;
+
+	cancel_delayed_work_sync(&gauge->account_work);
+}
+
 static int mt6359p_gauge_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -298,6 +657,9 @@ static int mt6359p_gauge_probe(struct platform_device *pdev)
 	gauge->dev = dev;
 	gauge->regmap = pmic->regmap;
 	mutex_init(&gauge->latch_lock);
+	mutex_init(&gauge->account_lock);
+	INIT_DEFERRABLE_WORK(&gauge->account_work, mt6359p_account_work);
+	gauge->design_uah = mt6359p_profile_design_uah(dev);
 
 	ret = device_property_read_u32(dev, "shunt-resistor-micro-ohms",
 				       &gauge->shunt_uohm);
@@ -335,6 +697,13 @@ static int mt6359p_gauge_probe(struct platform_device *pdev)
 	psy = devm_power_supply_register(dev, &gauge->desc, &config);
 	if (IS_ERR(psy))
 		return PTR_ERR(psy);
+	gauge->psy = psy;
+	ret = devm_add_action_or_reset(dev, mt6359p_cancel_account, gauge);
+	if (ret)
+		return ret;
+	mt6359p_account_work(&gauge->account_work.work);
+	dev_info(dev, "design capacity %d uAh from the stock profile\n",
+		 gauge->design_uah);
 	if (gauge->desc.no_thermal) {
 		struct thermal_zone_device *zone;
 

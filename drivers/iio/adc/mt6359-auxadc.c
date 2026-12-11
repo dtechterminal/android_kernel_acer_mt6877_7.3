@@ -553,8 +553,13 @@ static int mt6359_read_imp(struct mt6359_auxadc *adc_dev,
 	if (ret)
 		return ret;
 
+	/*
+	 * AUXADC_IMP3 holds a 15-bit result with the ready flag in bit 15
+	 * (stock MT6359P: PMIC_AUXADC_ADC_OUT_IMP_MASK 0x7FFF, RDY shift 15).
+	 * Without the mask a settled reading reports VBAT + 6.3 V.
+	 */
 	if (vbat)
-		*vbat = val_v;
+		*vbat = val_v & GENMASK(chan->scan_type.realbits - 1, 0);
 	if (ibat)
 		*ibat = val_i;
 
