@@ -86,6 +86,12 @@
 
 #define I2C_DRV_NAME		"i2c-mt65xx"
 
+/*
+ * MT6877 (MTK 4.19 i2c-mtk): messages of up to 8 bytes go through the
+ * FIFO with DMA off in CONTROL; only longer ones use APDMA.
+ */
+#define I2C_FIFO_SMALL_MAX		8
+
 /**
  * enum i2c_mt65xx_clks - Clocks enumeration for MT65XX I2C
  *
@@ -273,6 +279,7 @@ struct mtk_i2c_compatible {
 	unsigned char apdma_sync: 1;
 	unsigned char apdma_v1: 1;
 	unsigned char addr1: 1;
+	unsigned char fifo_small: 1;
 	unsigned char max_dma_support;
 };
 
@@ -483,6 +490,7 @@ static const struct mtk_i2c_compatible mt6877_compat = {
 	.apdma_sync = 1,
 	.apdma_v1 = 1,
 	.addr1 = 1,
+	.fifo_small = 1,
 	.max_dma_support = 36,
 };
 
@@ -1026,6 +1034,8 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 	u16 control_reg;
 	u16 restart_flag = 0;
 	u16 dma_sync = 0;
+	bool fifo = false;
+	u16 i;
 	u32 reg_4g_mode;
 	u32 reg_dma_reset;
 	u8 *dma_rd_buf = NULL;
@@ -1036,12 +1046,17 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 
 	i2c->irq_stat = 0;
 
+	if (i2c->dev_comp->fifo_small && msgs->len <= I2C_FIFO_SMALL_MAX &&
+	    (i2c->op != I2C_MASTER_WRRD ||
+	     (msgs + 1)->len <= I2C_FIFO_SMALL_MAX))
+		fifo = true;
+
 	if (i2c->auto_restart)
 		restart_flag = I2C_RS_TRANSFER;
 
 	reinit_completion(&i2c->msg_complete);
 
-	if (i2c->dev_comp->apdma_sync &&
+	if (!fifo && i2c->dev_comp->apdma_sync &&
 	    i2c->op != I2C_MASTER_WRRD && num > 1) {
 		mtk_i2c_writew(i2c, 0x00, OFFSET_DEBUGCTRL);
 		writel(I2C_DMA_HANDSHAKE_RST | I2C_DMA_WARM_RST,
@@ -1070,6 +1085,17 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 
 	if (i2c->op == I2C_MASTER_WRRD)
 		control_reg |= I2C_CONTROL_DIR_CHANGE | I2C_CONTROL_RS;
+
+	if (i2c->dev_comp->fifo_small) {
+		control_reg &= ~(I2C_CONTROL_DMA_EN | I2C_CONTROL_DMAACK_EN |
+				 I2C_CONTROL_ASYNC_MODE);
+		if (!fifo) {
+			control_reg |= I2C_CONTROL_DMA_EN;
+			if (i2c->dev_comp->dma_sync)
+				control_reg |= I2C_CONTROL_DMAACK_EN |
+					       I2C_CONTROL_ASYNC_MODE;
+		}
+	}
 
 	mtk_i2c_writew(i2c, control_reg, OFFSET_CONTROL);
 
@@ -1109,7 +1135,12 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 	}
 
 	/* Prepare buffer data to start transfer */
-	if (i2c->op == I2C_MASTER_RD) {
+	if (fifo) {
+		if (i2c->op != I2C_MASTER_RD)
+			for (i = 0; i < msgs->len; i++)
+				writeb(msgs->buf[i], i2c->base +
+				       i2c->dev_comp->regs[OFFSET_DATA_PORT]);
+	} else if (i2c->op == I2C_MASTER_RD) {
 		writel(I2C_DMA_INT_FLAG_NONE, i2c->pdmabase + OFFSET_INT_FLAG);
 		writel(I2C_DMA_CON_RX | dma_sync, i2c->pdmabase + OFFSET_CON);
 
@@ -1208,7 +1239,10 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 		writel((msgs + 1)->len, i2c->pdmabase + OFFSET_RX_LEN);
 	}
 
-	writel(I2C_DMA_START_EN, i2c->pdmabase + OFFSET_EN);
+	/* flush the FIFO / DMA setup before START */
+	mb();
+	if (!fifo)
+		writel(I2C_DMA_START_EN, i2c->pdmabase + OFFSET_EN);
 
 	if (!i2c->auto_restart) {
 		start_reg = I2C_TRANSAC_START;
@@ -1226,7 +1260,16 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 	mtk_i2c_writew(i2c, ~(restart_flag | I2C_HS_NACKERR | I2C_ACKERR |
 			    I2C_ARB_LOST | I2C_TRANSAC_COMP), OFFSET_INTR_MASK);
 
-	if (i2c->op == I2C_MASTER_WR) {
+	if (fifo) {
+		struct i2c_msg *rd = i2c->op == I2C_MASTER_WRRD ? msgs + 1 :
+				     msgs;
+
+		if (ret && !(i2c->irq_stat & (I2C_HS_NACKERR | I2C_ACKERR)) &&
+		    i2c->op != I2C_MASTER_WR)
+			for (i = 0; i < rd->len; i++)
+				rd->buf[i] = readb(i2c->base +
+					i2c->dev_comp->regs[OFFSET_DATA_PORT]);
+	} else if (i2c->op == I2C_MASTER_WR) {
 		dma_unmap_single(i2c->dev, wpaddr,
 				 msgs->len, DMA_TO_DEVICE);
 

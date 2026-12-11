@@ -155,6 +155,7 @@ struct ft6426 {
 	bool gesture_irq_wake;
 	bool powered;
 	bool probe_logged;
+	bool split_read;
 	bool suspended;
 	bool display_off;
 	bool device_asleep;
@@ -227,6 +228,20 @@ void tpd_switch_normal_mode(void)
 }
 EXPORT_SYMBOL(tpd_switch_normal_mode);
 
+/* Lab: register write, STOP, then a separate read (no repeated start). */
+static int ft6426_read_split(struct i2c_client *client, u8 reg, u8 *data,
+			     u16 length)
+{
+	int ret = i2c_master_send(client, &reg, 1);
+
+	if (ret != 1)
+		return ret < 0 ? ret : -EIO;
+	ret = i2c_master_recv(client, data, length);
+	if (ret < 0)
+		return ret;
+	return ret == length ? 0 : -EIO;
+}
+
 static int ft6426_read(struct ft6426 *ts, u8 reg, u8 *data, u16 length)
 {
 	struct i2c_client *client = ts->bus_client;
@@ -237,6 +252,8 @@ static int ft6426_read(struct ft6426 *ts, u8 reg, u8 *data, u16 length)
 	};
 	int ret;
 
+	if (ts->split_read)
+		return ft6426_read_split(client, reg, data, length);
 	ret = i2c_transfer(client->adapter, messages, ARRAY_SIZE(messages));
 	if (ret < 0)
 		return ret;
@@ -291,6 +308,27 @@ static int ft6426_try_id(struct ft6426 *ts, const char *what, int attempt)
 			 low);
 	if (!ret && ((high << 8) | low) == FT6426_CHIP_ID)
 		return 0;
+
+	/* Same two reads with a STOP between the register write and read. */
+	high = 0xee;
+	low = 0xee;
+	ret = ft6426_read_split(ts->bus_client, FT6426_REG_CHIP_ID_HIGH,
+				&high, 1);
+	ret_low = -EINVAL;
+	if (!ret) {
+		ret_low = ft6426_read_split(ts->bus_client,
+					    FT6426_REG_CHIP_ID_LOW, &low, 1);
+		ret = ret_low;
+	}
+	if (!ts->probe_logged)
+		dev_info(ts->dev, "m3_touch: %s %d @%#x split a3 ret %d id %02x 9f ret %d id %02x\n",
+			 what, attempt, ts->bus_client->addr, ret, high,
+			 ret_low, low);
+	if (!ret && ((high << 8) | low) == FT6426_CHIP_ID) {
+		dev_info(ts->dev, "m3_touch: combined write+read wrong, split reads from now on\n");
+		ts->split_read = true;
+		return 0;
+	}
 	return ret ?: -ENODEV;
 }
 
