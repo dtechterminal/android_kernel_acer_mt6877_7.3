@@ -1440,7 +1440,15 @@ static int mtk_i2c_probe(struct platform_device *pdev)
 	i2c->adap.quirks = i2c->dev_comp->quirks;
 	i2c->adap.timeout = 2 * HZ;
 	i2c->adap.retries = 1;
-	i2c->adap.bus_regulator = devm_regulator_get_optional(&pdev->dev, "vbus");
+	/*
+	 * Only the bus node's own vbus-supply. The regulator core also
+	 * searches child nodes, and a USB Type-C controller on the bus (the
+	 * MT6877 MT6360 tcpc) has a vbus-supply that points at a regulator
+	 * behind this same adapter, so the adapter would defer forever.
+	 */
+	if (of_property_present(pdev->dev.of_node, "vbus-supply"))
+		i2c->adap.bus_regulator =
+			devm_regulator_get_optional(&pdev->dev, "vbus");
 	if (IS_ERR(i2c->adap.bus_regulator)) {
 		if (PTR_ERR(i2c->adap.bus_regulator) == -ENODEV)
 			i2c->adap.bus_regulator = NULL;

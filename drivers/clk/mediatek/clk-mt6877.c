@@ -2466,30 +2466,58 @@ static const struct mtk_gate imps_clks[] = {
 	GATE_IMPS(3, "imps_ap_clock_i2c9"),
 };
 
-static void clk_mt6877_unregister_imps(void *data)
+/* Wrap-W has the same gate layout; its one gate feeds I2C0 (the touch bus). */
+static const struct mtk_gate impw_clks[] = {
+	GATE_IMPS(0, "impw_ap_clock_i2c0"),
+};
+
+struct clk_mt6877_imp_gates {
+	const struct mtk_gate *clks;
+	unsigned int num;
+	struct clk_hw_onecell_data *clk_data;
+};
+
+static void clk_mt6877_unregister_imp(void *data)
 {
-	mtk_clk_unregister_gates(imps_clks, ARRAY_SIZE(imps_clks), data);
+	struct clk_mt6877_imp_gates *imp = data;
+
+	mtk_clk_unregister_gates(imp->clks, imp->num, imp->clk_data);
+}
+
+static int clk_mt6877_imp_probe(struct platform_device *pdev,
+				const struct mtk_gate *clks, unsigned int num)
+{
+	struct device *dev = &pdev->dev;
+	struct clk_mt6877_imp_gates *imp;
+	int ret;
+
+	imp = devm_kzalloc(dev, sizeof(*imp), GFP_KERNEL);
+	if (!imp)
+		return -ENOMEM;
+	imp->clks = clks;
+	imp->num = num;
+	imp->clk_data = mtk_devm_alloc_clk_data(dev, num);
+	if (!imp->clk_data)
+		return -ENOMEM;
+
+	ret = mtk_clk_register_gates(dev, dev->of_node, clks, num, imp->clk_data);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(dev, clk_mt6877_unregister_imp, imp);
+	if (ret)
+		return ret;
+
+	return devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get, imp->clk_data);
 }
 
 static int clk_mt6877_imps_probe(struct platform_device *pdev)
 {
-	struct device *dev = &pdev->dev;
-	struct clk_hw_onecell_data *clk_data;
-	int ret;
+	return clk_mt6877_imp_probe(pdev, imps_clks, ARRAY_SIZE(imps_clks));
+}
 
-	clk_data = mtk_devm_alloc_clk_data(dev, ARRAY_SIZE(imps_clks));
-	if (!clk_data)
-		return -ENOMEM;
-
-	ret = mtk_clk_register_gates(dev, dev->of_node, imps_clks,
-				     ARRAY_SIZE(imps_clks), clk_data);
-	if (ret)
-		return ret;
-	ret = devm_add_action_or_reset(dev, clk_mt6877_unregister_imps, clk_data);
-	if (ret)
-		return ret;
-
-	return devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get, clk_data);
+static int clk_mt6877_impw_probe(struct platform_device *pdev)
+{
+	return clk_mt6877_imp_probe(pdev, impw_clks, ARRAY_SIZE(impw_clks));
 }
 
 static const struct of_device_id of_match_clk_mt6877[] = {
@@ -2505,6 +2533,9 @@ static const struct of_device_id of_match_clk_mt6877[] = {
 	}, {
 		.compatible = "mediatek,mt6877-imp_iic_wrap_s",
 		.data = clk_mt6877_imps_probe,
+	}, {
+		.compatible = "mediatek,mt6877-imp_iic_wrap_w",
+		.data = clk_mt6877_impw_probe,
 	}, {
 		/* sentinel */
 	}
