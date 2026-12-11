@@ -17,6 +17,7 @@
 #include <linux/mutex.h>
 #include <linux/of_irq.h>
 #include <linux/of_platform.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
 #include <linux/tpd_m3.h>
@@ -129,6 +130,7 @@ struct ft6426 {
 	struct device *dev;
 	struct input_dev *input;
 	struct regulator *supply;
+	struct device *board_dev;
 	struct gpio_desc *reset;
 	struct ft6426_contact last_contact;
 	struct drm_panel_follower panel_follower;
@@ -152,6 +154,7 @@ struct ft6426 {
 	bool gesture_active;
 	bool gesture_irq_wake;
 	bool powered;
+	bool probe_logged;
 	bool suspended;
 	bool display_off;
 	bool device_asleep;
@@ -254,22 +257,108 @@ static int ft6426_read_touch(struct ft6426 *ts, u8 *data, u16 length)
 	return ret;
 }
 
+/*
+ * Lab: stock probe polls 0xa3/0x9f every 200 ms for up to 1 s after the 200 ms
+ * reset delay, then switches an I2C-HID image to standard mode (EB AA 09) and
+ * reads again. Every attempt is logged with its I2C result and ID bytes.
+ */
+static int ft6426_raw_read(struct i2c_client *bus, u16 addr, u8 reg, u8 *val)
+{
+	struct i2c_msg messages[] = {
+		{ .addr = addr, .len = 1, .buf = &reg },
+		{ .addr = addr, .flags = I2C_M_RD, .len = 1, .buf = val },
+	};
+	int ret = i2c_transfer(bus->adapter, messages, ARRAY_SIZE(messages));
+
+	if (ret < 0)
+		return ret;
+	return ret == ARRAY_SIZE(messages) ? 0 : -EIO;
+}
+
+static int ft6426_try_id(struct ft6426 *ts, const char *what, int attempt)
+{
+	u8 high = 0xee, low = 0xee;
+	int ret, ret_low = -EINVAL;
+
+	ret = ft6426_read(ts, FT6426_REG_CHIP_ID_HIGH, &high, 1);
+	if (!ret) {
+		ret_low = ft6426_read(ts, FT6426_REG_CHIP_ID_LOW, &low, 1);
+		ret = ret_low;
+	}
+	if (!ts->probe_logged)
+		dev_info(ts->dev, "m3_touch: %s %d @%#x a3 ret %d id %02x 9f ret %d id %02x\n",
+			 what, attempt, ts->bus_client->addr, ret, high, ret_low,
+			 low);
+	if (!ret && ((high << 8) | low) == FT6426_CHIP_ID)
+		return 0;
+	return ret ?: -ENODEV;
+}
+
+static void ft6426_log_state(struct ft6426 *ts)
+{
+	u8 val = 0xee;
+	int ret;
+
+	dev_info(ts->dev, "m3_touch: supply enabled %d uV %d reset raw %d\n",
+		 regulator_is_enabled(ts->supply),
+		 regulator_get_voltage(ts->supply),
+		 gpiod_get_raw_value_cansleep(ts->reset));
+	ret = ft6426_raw_read(ts->bus_client, FT6426_M3_DT_ADDR,
+			      FT6426_REG_CHIP_ID_HIGH, &val);
+	dev_info(ts->dev, "m3_touch: @0x5d a3 ret %d val %02x\n", ret, val);
+	val = 0xee;
+	ret = ft6426_raw_read(ts->bus_client, ts->bus_client->addr,
+			      FT6426_REG_FIRMWARE_VERSION, &val);
+	dev_info(ts->dev, "m3_touch: @%#x a6 ret %d val %02x\n",
+		 ts->bus_client->addr, ret, val);
+}
+
 static int ft6426_wait_ready(struct ft6426 *ts)
 {
-	u8 high, low;
+	u8 hid[3] = { 0xeb, 0xaa, 0x09 };
+	u8 back[3] = { 0xee, 0xee, 0xee };
+	struct i2c_msg write = {
+		.addr = ts->bus_client->addr, .len = sizeof(hid), .buf = hid,
+	};
+	struct i2c_msg read = {
+		.addr = ts->bus_client->addr, .flags = I2C_M_RD,
+		.len = sizeof(back), .buf = back,
+	};
 	int attempt, ret;
 
 	for (attempt = 0; attempt < 5; attempt++) {
-		ret = ft6426_read(ts, FT6426_REG_CHIP_ID_HIGH, &high, 1);
+		ret = ft6426_try_id(ts, "id", attempt);
 		if (!ret)
-			ret = ft6426_read(ts, FT6426_REG_CHIP_ID_LOW, &low, 1);
-		if (!ret && ((high << 8) | low) == FT6426_CHIP_ID)
-			return 0;
+			goto ready;
 		if (attempt < 4)
-			msleep(20);
+			msleep(200);
 	}
 
-	return ret ?: -ENODEV;
+	ret = i2c_transfer(ts->bus_client->adapter, &write, 1);
+	msleep(10);
+	if (ret == 1)
+		ret = i2c_transfer(ts->bus_client->adapter, &read, 1);
+	dev_info(ts->dev, "m3_touch: hid2std ret %d back %02x %02x %02x\n",
+		 ret, back[0], back[1], back[2]);
+	for (attempt = 0; attempt < 3; attempt++) {
+		ret = ft6426_try_id(ts, "hid-id", attempt);
+		if (!ret)
+			goto ready;
+		msleep(200);
+	}
+	if (!ts->probe_logged)
+		ft6426_log_state(ts);
+	ts->probe_logged = true;
+	dev_err(ts->dev, "m3_touch: no FT6426 at %#x: %d\n",
+		ts->bus_client->addr, ret);
+	return ret;
+
+ready:
+	if (!ts->probe_logged)
+		dev_info(ts->dev, "m3_touch: FT6426 ready at %#x\n",
+			 ts->bus_client->addr);
+	ts->probe_logged = true;
+	return 0;
 }
 
 static int ft6426_power_on(struct ft6426 *ts)
@@ -863,6 +952,28 @@ static void ft6426_put_board(void *data)
 	put_device(data);
 }
 
+static void ft6426_put_irq_pins(void *data)
+{
+	pinctrl_put(data);
+}
+
+static int ft6426_select_irq_pins(struct device *dev, struct device *board)
+{
+	const char *state = "state_eint_as_int";
+	struct pinctrl *pins;
+
+	if (of_property_match_string(board->of_node, "pinctrl-names", state) < 0)
+		return 0;
+
+	pins = pinctrl_get_select(board, state);
+	if (IS_ERR(pins)) {
+		dev_info(dev, "m3_touch: %s: %ld\n", state, PTR_ERR(pins));
+		return PTR_ERR(pins);
+	}
+
+	return devm_add_action_or_reset(dev, ft6426_put_irq_pins, pins);
+}
+
 static int ft6426_read_board(struct i2c_client *client, struct ft6426 *ts)
 {
 	struct device *dev = &client->dev;
@@ -881,6 +992,7 @@ static int ft6426_read_board(struct i2c_client *client, struct ft6426 *ts)
 	ret = devm_add_action_or_reset(dev, ft6426_put_board, &board->dev);
 	if (ret)
 		return ret;
+	ts->board_dev = &board->dev;
 
 	ret = of_property_read_u32_array(board->dev.of_node, "tpd-resolution",
 					 ts->size, ARRAY_SIZE(ts->size));
@@ -1417,6 +1529,7 @@ static int fts_ts_probe(struct i2c_client *client)
 	ts = devm_kzalloc(dev, sizeof(*ts), GFP_KERNEL);
 	if (!ts)
 		return -ENOMEM;
+	ts->dev = dev;
 
 	ret = ft6426_read_board(client, ts);
 	if (ret)
@@ -1455,6 +1568,9 @@ static int fts_ts_probe(struct i2c_client *client)
 	ts->log_level = 1;
 	i2c_set_clientdata(client, ts);
 	ret = ft6426_register_input(dev, ts);
+	if (ret)
+		return ret;
+	ret = ft6426_select_irq_pins(dev, ts->board_dev);
 	if (ret)
 		return ret;
 
