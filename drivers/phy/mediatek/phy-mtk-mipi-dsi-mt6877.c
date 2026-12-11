@@ -50,6 +50,7 @@ struct mt6877_mipitx {
 	u32 boot_con0, boot_con1;
 	int prepare_ret;
 	unsigned long prepare_rate;
+	unsigned long retuned_from;	/* bootloader rate replaced, 0: none */
 };
 
 static unsigned long mt6877_mipi_tx_hw_rate(u32 con0, u32 con1)
@@ -73,7 +74,7 @@ static ssize_t pll_hw_show(struct device *dev, struct device_attribute *attr, ch
 	return sysfs_emit(buf,
 			  "now:  con0 %08x con1 %08x pwr %08x en %lu posdiv %lu rate %lu Hz\n"
 			  "boot: con0 %08x con1 %08x en %lu posdiv %lu rate %lu Hz\n"
-			  "requested data_rate %u Hz, last prepare %d at %lu Hz\n",
+			  "requested data_rate %u Hz, last prepare %d at %lu Hz, retuned from %lu Hz\n",
 			  con0, con1, readl(mipi_tx->regs + MIPITX_PLL_PWR),
 			  (unsigned long)!!(con1 & RG_DSI_PLL_EN),
 			  (unsigned long)FIELD_GET(RG_DSI_PLL_POSDIV, con1),
@@ -82,7 +83,8 @@ static ssize_t pll_hw_show(struct device *dev, struct device_attribute *attr, ch
 			  (unsigned long)!!(priv->boot_con1 & RG_DSI_PLL_EN),
 			  (unsigned long)FIELD_GET(RG_DSI_PLL_POSDIV, priv->boot_con1),
 			  mt6877_mipi_tx_hw_rate(priv->boot_con0, priv->boot_con1),
-			  mipi_tx->data_rate, priv->prepare_ret, priv->prepare_rate);
+			  mipi_tx->data_rate, priv->prepare_ret, priv->prepare_rate,
+			  priv->retuned_from);
 }
 static DEVICE_ATTR_RO(pll_hw);
 #endif
@@ -178,20 +180,35 @@ static int mt6877_mipi_tx_pll_prepare(struct clk_hw *hw)
 		u32 con0 = readl(base + MIPITX_PLL_CON0);
 
 		priv->prepare_rate = rate;
-		if (FIELD_GET(RG_DSI_PLL_POSDIV, ctrl) != posdiv || con0 != pcw) {
-			dev_warn(mipi_tx->dev,
-				 "PLL left on at %lu Hz (con0 %08x posdiv %lu), want %lu Hz (pcw %08x posdiv %u); keeping it\n",
-				 mt6877_mipi_tx_hw_rate(con0, ctrl), con0,
-				 (unsigned long)FIELD_GET(RG_DSI_PLL_POSDIV, ctrl), rate, pcw, posdiv);
-			priv->prepare_ret = -EBUSY;
-			return -EBUSY;
-		}
 		priv->prepare_ret = 0;
+		if (FIELD_GET(RG_DSI_PLL_POSDIV, ctrl) == posdiv && con0 == pcw)
+			return 0;
+		/*
+		 * The bootloader left the PLL running at its own rate (LK on the
+		 * M3: 100 MHz, which ran our 60 Hz mode at 39.6 Hz). Retune it in
+		 * place, as the vendor driver's prepare does from off: PLL off,
+		 * new PCW and post divider, PLL on. The lanes, impedance and
+		 * bandgap stay as LK set them; the DSI engine is reset right after.
+		 */
+		priv->retuned_from = mt6877_mipi_tx_hw_rate(con0, ctrl);
+		mtk_phy_clear_bits(base + MIPITX_SW_CTRL_CON4, BIT(0));
+		mtk_phy_clear_bits(base + MIPITX_PLL_CON1, RG_DSI_PLL_EN);
+		usleep_range(20, 40);
+		writel(pcw, base + MIPITX_PLL_CON0);
+		mtk_phy_update_field(base + MIPITX_PLL_CON1, RG_DSI_PLL_POSDIV, posdiv);
+		mtk_phy_set_bits(base + MIPITX_PLL_CON1, RG_DSI_PLL_EN);
+		usleep_range(50, 100);
+		mtk_phy_set_bits(base + MIPITX_SW_CTRL_CON4, BIT(0));
+		dev_info(mipi_tx->dev,
+			 "MIPI TX PLL retuned from %lu Hz (bootloader) to %lu Hz (pcw %08x posdiv %u)\n",
+			 priv->retuned_from,
+			 mt6877_mipi_tx_hw_rate(readl(base + MIPITX_PLL_CON0),
+						readl(base + MIPITX_PLL_CON1)),
+			 pcw, posdiv);
 		return 0;
 	}
 	((struct mt6877_mipitx *)mipi_tx->priv)->prepare_rate = rate;
 	((struct mt6877_mipitx *)mipi_tx->priv)->prepare_ret = 0;
-
 	writel(0, base + MIPITX_PRESERVED);
 	writel(0x00ff12e0, base + MIPITX_PLL_CON4);
 	writel(0x3fff0180, base + MIPITX_LANE_CON);

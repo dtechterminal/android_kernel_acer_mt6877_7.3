@@ -731,9 +731,11 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 	}
 
 	ret = phy_power_on(dsi->phy);
-	if (ret)
-		dev_warn(dev, "MIPI D-PHY power on failed: %d (data rate %u)\n", ret,
-			 dsi->data_rate);
+	if (ret) {
+		dev_err(dev, "MIPI D-PHY power on failed: %d (data rate %u)\n", ret,
+			dsi->data_rate);
+		goto err_refcount;
+	}
 
 	ret = clk_prepare_enable(dsi->engine_clk);
 	if (ret < 0) {

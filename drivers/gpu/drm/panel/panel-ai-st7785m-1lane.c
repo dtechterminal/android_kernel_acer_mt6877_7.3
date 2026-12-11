@@ -47,12 +47,22 @@ struct st7785m_command {
 	.data = { __VA_ARGS__ },					\
 }
 #define DCS(...) ST7785M_CMD(false, __VA_ARGS__)
+
+/*
+ * RAMCTRL (B0) first parameter: RM=1 (GRAM written from the video stream)
+ * and DM=01 (display timing from the RGB/video interface). Stock used
+ * DM=00, so the panel scanned GRAM on its own oscillator (31 Hz on LK's
+ * C6 7f, drifting between boots) against the host's video frames and
+ * tore; with DM=01 its scan follows the host frame by frame (r5x1: TE
+ * period moved to exactly the host period).
+ */
+#define ST7785M_RAMCTRL_RGB	0x11
 #define GENERIC(...) ST7785M_CMD(true, __VA_ARGS__)
 
 static const struct st7785m_command st7785m_low_id[] = {
 	DCS(MIPI_DCS_SET_ADDRESS_MODE, 0x00, 0x00),
 	DCS(MIPI_DCS_SET_PIXEL_FORMAT, 0x00, 0x66),
-	GENERIC(0xb0, 0x00, 0x10),
+	GENERIC(0xb0, 0x00, ST7785M_RAMCTRL_RGB),
 	GENERIC(0xb2, 0x00, 0x0c, 0x00, 0x0c, 0x00, 0x00,
 		0x00, 0x33, 0x00, 0x33),
 	GENERIC(0xb7, 0x00, 0x61),
@@ -76,7 +86,7 @@ static const struct st7785m_command st7785m_low_id[] = {
 };
 
 static const struct st7785m_command st7785m_high_id[] = {
-	GENERIC(0xb0, 0x00, 0x10),
+	GENERIC(0xb0, 0x00, ST7785M_RAMCTRL_RGB),
 	GENERIC(0xb2, 0x00, 0x0c, 0x00, 0x0c, 0x00, 0x00,
 		0x00, 0x33, 0x00, 0x33),
 	DCS(MIPI_DCS_SET_TEAR_ON, 0x00, 0x00),
@@ -280,10 +290,26 @@ static int st7785m_unprepare(struct drm_panel *panel)
 
 static int st7785m_enable(struct drm_panel *panel)
 {
+	static const u8 ramctrl[] = { 0xb0, 0x00, ST7785M_RAMCTRL_RGB };
+	struct st7785m_panel *ctx = to_st7785m(panel);
+	ssize_t ret;
+
 	if (!panel->prepared)
 		return -EIO;
 
 	msleep(100);
+	/*
+	 * Video mode runs by now. Send DM=01 here as well as in the tables so
+	 * an adopted panel (LK's init, DM=00) follows the host too; mtk_dsi
+	 * sends it between two video frames.
+	 */
+	ret = mipi_dsi_generic_write(ctx->dsi, ramctrl, sizeof(ramctrl));
+	if (ret < 0)
+		dev_warn(panel->dev, "RAMCTRL DM=01 failed: %zd; panel scans on its own clock\n",
+			 ret);
+	else
+		dev_info(panel->dev, "st7785m: RAMCTRL b0 %02x, scan follows the host\n",
+			 ST7785M_RAMCTRL_RGB);
 	return 0;
 }
 
