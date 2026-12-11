@@ -22,6 +22,11 @@ void drm_log_register(struct drm_device *dev);
 static inline void drm_log_register(struct drm_device *dev) {}
 #endif
 
+#ifdef CONFIG_DRM_CLIENT_DTT_BOOT_TE_PROBE
+struct kobject;
+int dtt_boot_te_probe_init(struct kobject *kobj);
+#endif
+
 #ifdef CONFIG_DRM_CLIENT_DTT_BOOT
 void drm_dtt_boot_register(struct drm_device *dev);
 #else

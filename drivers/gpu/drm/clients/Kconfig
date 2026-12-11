@@ -99,6 +99,15 @@ config DRM_CLIENT_DTT_BOOT
 	  when a DRM master exists or 1 is written to handover. It prints
 	  no text on the panel.
 
+config DRM_CLIENT_DTT_BOOT_TE_PROBE
+	bool "Lab: count ST7785M TE edges on GPIO39 (EINT 37)"
+	depends on DRM_CLIENT_DTT_BOOT && PINCTRL_MT6877
+	help
+	  Lab only. Takes GPIO39 (stock DSI_TE) as EINT 37, counts rising
+	  edges and measures their period in /sys/kernel/dtt_boot/te_count,
+	  te_period_us and te_info, to learn whether the panel's TE line is
+	  wired and at what rate the panel scans.
+
 choice
 	prompt "Default DRM Client"
 	depends on DRM_CLIENT_SELECTION

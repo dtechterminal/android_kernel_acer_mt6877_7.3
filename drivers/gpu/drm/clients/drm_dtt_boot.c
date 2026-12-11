@@ -472,8 +472,15 @@ static int __init dtt_boot_sysfs_init(void)
 {
 	struct kobject *kobj = kobject_create_and_add("dtt_boot", kernel_kobj);
 
+	int ret;
+
 	if (!kobj)
 		return -ENOMEM;
-	return sysfs_create_group(kobj, &dtt_boot_group);
+	ret = sysfs_create_group(kobj, &dtt_boot_group);
+#ifdef CONFIG_DRM_CLIENT_DTT_BOOT_TE_PROBE
+	if (!ret)
+		ret = dtt_boot_te_probe_init(kobj);
+#endif
+	return ret;
 }
 core_initcall_sync(dtt_boot_sysfs_init);

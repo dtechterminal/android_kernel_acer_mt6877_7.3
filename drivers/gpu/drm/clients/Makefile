@@ -5,5 +5,6 @@ subdir-ccflags-y += -I$(src)/..
 drm_client_lib-y := drm_client_setup.o
 drm_client_lib-$(CONFIG_DRM_CLIENT_LOG) += drm_log.o
 drm_client_lib-$(CONFIG_DRM_CLIENT_DTT_BOOT) += drm_dtt_boot.o
+drm_client_lib-$(CONFIG_DRM_CLIENT_DTT_BOOT_TE_PROBE) += drm_dtt_boot_te.o
 drm_client_lib-$(CONFIG_DRM_FBDEV_EMULATION) += drm_fbdev_client.o
 obj-$(CONFIG_DRM_CLIENT_LIB) += drm_client_lib.o
