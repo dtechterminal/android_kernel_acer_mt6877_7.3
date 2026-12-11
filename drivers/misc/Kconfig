@@ -670,5 +670,13 @@ config M3_LAB_USB_DEVICE
 	  state ("m3_usb:") at probe and every 10 s, plus the UDC core's
 	  "m3_udc:" lines. Never enable this in a release image.
 
+config M3_LAB_TOUCH_LOG
+	bool "Acer M3 lab touch and I2C bring-up log"
+	help
+	  Lab-only. i2c-mt65xx logs each bus's timing registers at probe
+	  ("m3_i2c:"); ft6426-m3 logs the chip-ID wait, one combined
+	  write+read chip-ID test and the first five touch IRQs' raw frames
+	  ("m3_touch:"). Never enable this in a release image.
+
 source "drivers/misc/mtk_mddp/Kconfig"
 endmenu

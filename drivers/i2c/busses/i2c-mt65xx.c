@@ -280,6 +280,7 @@ struct mtk_i2c_compatible {
 	unsigned char apdma_v1: 1;
 	unsigned char addr1: 1;
 	unsigned char fifo_small: 1;
+	unsigned char clk_div_in_ip: 1;
 	unsigned char max_dma_support;
 };
 
@@ -320,21 +321,7 @@ struct mtk_i2c {
 	bool ignore_restart_irq;
 	struct mtk_i2c_ac_timing ac_timing;
 	const struct mtk_i2c_compatible *dev_comp;
-	/* lab: runtime speed override (lab_i2c0_khz) */
-	unsigned long parent_rate;
-	unsigned int speed_dt;
-	unsigned int lab_khz_applied;
-	bool lab_bus;
 };
-
-/*
- * Lab (MT6877): multi-byte reads from FT6426 on i2c0 return repeated bytes.
- * Writing a speed in kHz here reprograms i2c0 timing before its next
- * transfer (0 = DT clock-frequency); the new timing registers are logged.
- */
-static unsigned int lab_i2c0_khz;
-module_param(lab_i2c0_khz, uint, 0644);
-MODULE_PARM_DESC(lab_i2c0_khz, "lab: i2c0 (11e00000) bus speed override in kHz, 0 = DT");
 
 /**
  * struct i2c_spec_values:
@@ -505,6 +492,7 @@ static const struct mtk_i2c_compatible mt6877_compat = {
 	.apdma_v1 = 1,
 	.addr1 = 1,
 	.fifo_small = 1,
+	.clk_div_in_ip = 1,
 	.max_dma_support = 36,
 };
 
@@ -601,6 +589,7 @@ static void mtk_i2c_init_hw(struct mtk_i2c *i2c)
 	u16 control_reg;
 	u16 intr_stat_reg;
 	u16 ext_conf_val;
+	u16 clk_div;
 
 	mtk_i2c_writew(i2c, I2C_CHN_CLR_FLAG, OFFSET_START);
 	intr_stat_reg = mtk_i2c_readw(i2c, OFFSET_INTR_STAT);
@@ -647,9 +636,13 @@ static void mtk_i2c_init_hw(struct mtk_i2c *i2c)
 		ext_conf_val = I2C_FS_START_CON;
 
 	if (i2c->dev_comp->timing_adjust) {
+		clk_div = i2c->ac_timing.inter_clk_div;
+		/* MTK 4.19 set_dt_div: the same divider in both fields. */
+		if (i2c->dev_comp->clk_div_in_ip)
+			clk_div |= clk_div << 8;
+
 		ext_conf_val = i2c->ac_timing.ext;
-		mtk_i2c_writew(i2c, i2c->ac_timing.inter_clk_div,
-			       OFFSET_CLOCK_DIV);
+		mtk_i2c_writew(i2c, clk_div, OFFSET_CLOCK_DIV);
 		mtk_i2c_writew(i2c, I2C_SCL_MIS_COMP_VALUE,
 			       OFFSET_SCL_MIS_COMP_POINT);
 		mtk_i2c_writew(i2c, i2c->ac_timing.sda_timing,
@@ -926,11 +919,22 @@ static void mtk_i2c_set_speed(struct mtk_i2c *i2c, unsigned int parent_clk)
 	unsigned int l_sample_cnt;
 	unsigned int target_speed;
 	unsigned int clk_div;
+	unsigned int min_clk_div = 1;
 	unsigned int max_clk_div;
 	int ret;
 
 	target_speed = i2c->speed_hz;
-	parent_clk /= i2c->clk_src_div;
+	/*
+	 * Vendor MT6877 trees carry clock-div = <5> for the divider inside
+	 * the I2C block (CLOCK_DIV), which MTK 4.19 i2c-mtk programs
+	 * (set_dt_div). Dividing the parent here but writing CLOCK_DIV = 0
+	 * ran the bus 5x faster than computed (400 kHz became ~2 MHz).
+	 * Start the CLOCK_DIV search at clock-div instead.
+	 */
+	if (i2c->dev_comp->clk_div_in_ip)
+		min_clk_div = i2c->clk_src_div;
+	else
+		parent_clk /= i2c->clk_src_div;
 
 	if (i2c->dev_comp->timing_adjust && i2c->dev_comp->ltiming_adjust)
 		max_clk_div = MAX_CLOCK_DIV_5BITS;
@@ -939,7 +943,7 @@ static void mtk_i2c_set_speed(struct mtk_i2c *i2c, unsigned int parent_clk)
 	else
 		max_clk_div = 1;
 
-	for (clk_div = 1; clk_div <= max_clk_div; clk_div++) {
+	for (clk_div = min_clk_div; clk_div <= max_clk_div; clk_div++) {
 		clk_src = parent_clk / clk_div;
 		i2c->ac_timing.inter_clk_div = clk_div - 1;
 
@@ -987,13 +991,19 @@ static void mtk_i2c_set_speed(struct mtk_i2c *i2c, unsigned int parent_clk)
 
 		break;
 	}
+	if (clk_div > max_clk_div)
+		dev_warn(i2c->dev, "no bus timing for %u Hz from %u Hz\n",
+			 target_speed, parent_clk);
 }
 
-static void mtk_i2c_lab_log_timing(struct mtk_i2c *i2c, const char *why)
+static void mtk_i2c_lab_log_timing(struct mtk_i2c *i2c,
+				   unsigned long parent_rate)
 {
+	if (!IS_ENABLED(CONFIG_M3_LAB_TOUCH_LOG))
+		return;
 	dev_info(i2c->dev,
-		 "m3_i2c: %s speed %u Hz (dt %u) parent %lu div %u inter_div %u timing 0x%x hs 0x%x ltiming 0x%x ac htiming 0x%x ltiming 0x%x hs 0x%x ext 0x%x sda 0x%x push_pull %d\n",
-		 why, i2c->speed_hz, i2c->speed_dt, i2c->parent_rate,
+		 "m3_i2c: probe speed %u Hz parent %lu clock-div %u inter_div %u timing 0x%x hs 0x%x ltiming 0x%x ac htiming 0x%x ltiming 0x%x hs 0x%x ext 0x%x sda 0x%x push_pull %d\n",
+		 i2c->speed_hz, parent_rate,
 		 i2c->clk_src_div, i2c->ac_timing.inter_clk_div,
 		 i2c->timing_reg, i2c->high_speed_reg, i2c->ltiming_reg,
 		 i2c->ac_timing.htiming, i2c->ac_timing.ltiming,
@@ -1349,18 +1359,6 @@ static int mtk_i2c_transfer(struct i2c_adapter *adap,
 	if (ret)
 		goto err_regulator;
 
-	if (i2c->lab_bus) {
-		unsigned int khz = READ_ONCE(lab_i2c0_khz);
-
-		if (khz != i2c->lab_khz_applied) {
-			i2c->lab_khz_applied = khz;
-			i2c->speed_hz = khz ? khz * 1000 : i2c->speed_dt;
-			mtk_i2c_set_speed(i2c, i2c->parent_rate);
-			mtk_i2c_init_hw(i2c);
-			mtk_i2c_lab_log_timing(i2c, "lab override");
-		}
-	}
-
 	i2c->auto_restart = i2c->dev_comp->auto_restart;
 
 	/* checking if we can skip restart and optimize using WRRD mode */
@@ -1583,12 +1581,8 @@ static int mtk_i2c_probe(struct platform_device *pdev)
 
 	strscpy(i2c->adap.name, I2C_DRV_NAME, sizeof(i2c->adap.name));
 
-	i2c->parent_rate = clk_get_rate(i2c->clocks[speed_clk].clk);
-	i2c->speed_dt = i2c->speed_hz;
-	i2c->lab_bus = strstr(dev_name(&pdev->dev), "11e00000") != NULL;
-	mtk_i2c_set_speed(i2c, i2c->parent_rate);
-	if (i2c->lab_bus)
-		mtk_i2c_lab_log_timing(i2c, "probe");
+	mtk_i2c_set_speed(i2c, clk_get_rate(i2c->clocks[speed_clk].clk));
+	mtk_i2c_lab_log_timing(i2c, clk_get_rate(i2c->clocks[speed_clk].clk));
 
 	if (i2c->dev_comp->max_dma_support > 32) {
 		ret = dma_set_mask(&pdev->dev,
