@@ -289,13 +289,40 @@ static int ft6426_read_chunked(struct ft6426 *ts, u8 reg, u8 *data, u16 length)
 	return 0;
 }
 
+/*
+ * Lab (MT6877, r5p): every multi-byte read (FIFO or APDMA) returns bytes
+ * repeated 2x/3x, while 1-byte split reads are correct. With touch_byte_mode
+ * (default) read the touch frame one register per transfer: write reg, STOP,
+ * read 1 byte.
+ */
+static bool touch_byte_mode = true;
+module_param(touch_byte_mode, bool, 0644);
+MODULE_PARM_DESC(touch_byte_mode, "lab: read touch frame one byte per transfer (default on)");
+
+static int ft6426_read_bytes(struct ft6426 *ts, u8 reg, u8 *data, u16 length)
+{
+	u16 i;
+	int ret;
+
+	for (i = 0; i < length; i++) {
+		ret = ft6426_read_split(ts->bus_client, reg + i, data + i, 1);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
 /* The caller holds report_lock while updating the factory snapshot. */
 static int ft6426_read_touch(struct ft6426 *ts, u8 *data, u16 length)
 {
 	int ret;
 
 	memset(ts->touch_point, 0xff, sizeof(ts->touch_point));
-	ret = ft6426_read_chunked(ts, FT6426_REG_TOUCH_DATA, data, length);
+	if (READ_ONCE(touch_byte_mode))
+		ret = ft6426_read_bytes(ts, FT6426_REG_TOUCH_DATA, data, length);
+	else
+		ret = ft6426_read_chunked(ts, FT6426_REG_TOUCH_DATA, data,
+					  length);
 	if (!ret)
 		memcpy(ts->touch_point, data,
 		       min_t(size_t, length, sizeof(ts->touch_point)));
@@ -632,14 +659,18 @@ static void ft6426_report_touch(struct ft6426 *ts, unsigned int n)
 	if (lab)
 		ft6426_lab_log_touch(ts, n, frame, ret, count, contacts,
 				     was_active);
-	if (lab && n <= 5 && READ_ONCE(touch_chunk)) {
-		/* Same frame as one 15-byte read (APDMA path), for comparison. */
+	if (n <= 20 && (READ_ONCE(touch_byte_mode) || READ_ONCE(touch_chunk))) {
+		/*
+		 * Same frame as one 15-byte read (APDMA path), for comparison
+		 * with the byte-mode frame (i2c_mt65xx.lab_i2c0_khz may change
+		 * the bus timing).
+		 */
 		u8 one[FT6426_FRAME_SIZE];
 		int ret1;
 
 		memset(one, 0xee, sizeof(one));
 		ret1 = ft6426_read(ts, FT6426_REG_TOUCH_DATA, one, sizeof(one));
-		dev_info(ts->dev, "m3_touch: irq %u single-read raw %*ph ret %d split %d\n",
+		dev_info(ts->dev, "m3_touch: irq %u multi-read raw %*ph ret %d split %d\n",
 			 n, FT6426_FRAME_SIZE, one, ret1, ts->split_read);
 	}
 	if (count < 0) {
