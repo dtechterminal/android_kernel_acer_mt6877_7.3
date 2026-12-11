@@ -94,10 +94,11 @@ config DRM_CLIENT_DTT_BOOT
 	help
 	  Shows the DTT (D70) splash with a boot progress bar on the first
 	  240x320 panel from the first kernel modeset, advances the bar on
-	  kernel and init milestones (0..40 %), and exposes the value in
-	  /sys/kernel/dtt_boot/{progress,stage,handover}. It stops drawing
-	  when a DRM master exists or 1 is written to handover. It prints
-	  no text on the panel.
+	  kernel, driver-group and init milestones (0..40 %) with a caption
+	  from the embedded pre-rendered DTTCAPS1 strip, and exposes the
+	  state in /sys/kernel/dtt_boot/{progress,stage,caption,handover}.
+	  It stops drawing when a DRM master exists or 1 is written to
+	  handover.
 
 config DRM_CLIENT_DTT_BOOT_TE_PROBE
 	bool "Lab: count ST7785M TE edges on GPIO39 (EINT 37)"
