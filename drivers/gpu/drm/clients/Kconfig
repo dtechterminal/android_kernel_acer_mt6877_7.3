@@ -13,6 +13,7 @@ config DRM_CLIENT_SELECTION
 	tristate
 	depends on DRM
 	select DRM_CLIENT_LIB if DRM_CLIENT_LOG
+	select DRM_CLIENT_LIB if DRM_CLIENT_DTT_BOOT
 	select DRM_CLIENT_LIB if DRM_FBDEV_EMULATION
 	help
 	  Drivers that support in-kernel DRM clients have to select this
@@ -85,10 +86,23 @@ config DRM_CLIENT_LOG
 	  If you only need logs, but no terminal, or if you prefer userspace
 	  terminal, say "Y".
 
+config DRM_CLIENT_DTT_BOOT
+	bool "DTT boot splash and progress bar"
+	depends on DRM_CLIENT_SELECTION=y
+	select DRM_CLIENT
+	select DRM_CLIENT_SETUP
+	help
+	  Shows the DTT (D70) splash with a boot progress bar on the first
+	  240x320 panel from the first kernel modeset, advances the bar on
+	  kernel and init milestones (0..40 %), and exposes the value in
+	  /sys/kernel/dtt_boot/{progress,stage,handover}. It stops drawing
+	  when a DRM master exists or 1 is written to handover. It prints
+	  no text on the panel.
+
 choice
 	prompt "Default DRM Client"
 	depends on DRM_CLIENT_SELECTION
-	depends on DRM_FBDEV_EMULATION || DRM_CLIENT_LOG
+	depends on DRM_FBDEV_EMULATION || DRM_CLIENT_LOG || DRM_CLIENT_DTT_BOOT
 	default DRM_CLIENT_DEFAULT_FBDEV
 	help
 	  Selects the default drm client.
@@ -111,6 +125,12 @@ config DRM_CLIENT_DEFAULT_LOG
 	  screen, but doesn't implement a full terminal. For that you will need
 	  a userspace terminal using drm/kms.
 
+config DRM_CLIENT_DEFAULT_DTT_BOOT
+	bool "dtt_boot"
+	depends on DRM_CLIENT_DTT_BOOT
+	help
+	  Use the DTT boot splash and progress bar as the default drm client.
+
 endchoice
 
 config DRM_CLIENT_DEFAULT
@@ -118,6 +138,7 @@ config DRM_CLIENT_DEFAULT
        depends on DRM_CLIENT
        default "fbdev" if DRM_CLIENT_DEFAULT_FBDEV
        default "log" if DRM_CLIENT_DEFAULT_LOG
+       default "dtt_boot" if DRM_CLIENT_DEFAULT_DTT_BOOT
        default ""
 
 endmenu

@@ -24,6 +24,7 @@
 #include <linux/string.h>
 #include <linux/ctype.h>
 #include <linux/delay.h>
+#include <linux/dtt_boot_progress.h>
 #include <linux/ioport.h>
 #include <linux/init.h>
 #include <linux/m3_bisect.h>
@@ -1686,6 +1687,7 @@ static noinline void __init kernel_init_freeable(void)
 	page_alloc_init_late();
 
 	do_basic_setup();
+	dtt_boot_progress_initcalls_done();
 
 	kunit_run_all_tests();
 

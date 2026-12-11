@@ -57,6 +57,7 @@
 #include <linux/syscalls.h>
 #include <linux/tsacct_kern.h>
 #include <linux/cn_proc.h>
+#include <linux/dtt_boot_progress.h>
 #include <linux/audit.h>
 #include <linux/kmod.h>
 #include <linux/m3_bisect.h>
@@ -1887,6 +1888,8 @@ static int bprm_execve(struct linux_binprm *bprm)
 	user_events_execve(current);
 	acct_update_integrals(current);
 	task_numa_free(current, false);
+	if (is_global_init(current))
+		dtt_boot_progress_init_exec();
 	return retval;
 
 out:
