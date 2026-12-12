@@ -367,6 +367,14 @@ struct mtu3 {
 	unsigned delayed_status:1;
 	unsigned gen2cp:1;
 	unsigned connected:1;
+	/*
+	 * r7r: a host link keeps the system awake (stock MTK holds a USB
+	 * wakelock while connected to a host). Not held for a wall charger,
+	 * which never brings the link up.
+	 */
+	struct wakeup_source *host_ws;
+	struct wakeup_source *resume_ws;
+	bool host_held;
 	unsigned async_callbacks:1;
 	unsigned separate_fifo:1;
 
@@ -442,6 +450,8 @@ void mtu3_gadget_reset(struct mtu3 *mtu);
 void mtu3_gadget_suspend(struct mtu3 *mtu);
 void mtu3_gadget_resume(struct mtu3 *mtu);
 void mtu3_gadget_disconnect(struct mtu3 *mtu);
+void mtu3_host_hold(struct mtu3 *mtu, bool hold, const char *why);
+void mtu3_resume_grace(struct mtu3 *mtu);
 
 irqreturn_t mtu3_ep0_isr(struct mtu3 *mtu);
 extern const struct usb_ep_ops mtu3_ep0_ops;

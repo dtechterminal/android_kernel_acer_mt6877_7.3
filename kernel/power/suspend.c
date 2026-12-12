@@ -662,8 +662,15 @@ static int enter_state(suspend_state_t state)
  */
 #ifdef CONFIG_M3_DIAG_RING
 /*
- * Lab only (r7q): the Acer M3 hard-hangs in both deep and s2idle suspend
- * (r7m, r7o, r7p). Until that is found, suspend is blocked from boot:
+ * Lab only (r7q, r7r). r7q blocked all suspend after the M3 dropped off USB
+ * in s2idle. r7p showed s2idle itself works (the gadget only stayed
+ * soft-disconnected while asleep; r7r's mtu3_usb_host wakeup source keeps a
+ * phone on a host awake), while deep is a hard reset (lk_crash). So:
+ *  - suspend.lab_nosuspend (default 0 since r7r) still blocks everything when
+ *    set, as below;
+ *  - suspend.lab_allow_deep (default 0) refuses deep (PSCI SYSTEM_SUSPEND)
+ *    with -EBUSY unless set, whatever /sys/power/mem_sleep says.
+ * With lab_nosuspend=1:
  *  - a kernel wakeup source "dtt_lab_nosuspend_kernel" is held from a late
  *    initcall, so a reader of /sys/power/wakeup_count (Android's suspend
  *    service) blocks and never tries to suspend;
@@ -672,7 +679,10 @@ static int enter_state(suspend_state_t state)
  * suspend.lab_nosuspend=0 on the cmdline, or
  * echo 0 > /sys/module/suspend/parameters/lab_nosuspend, releases both.
  */
-static bool lab_nosuspend = true;
+static bool lab_nosuspend;
+static bool lab_allow_deep;
+module_param(lab_allow_deep, bool, 0644);
+MODULE_PARM_DESC(lab_allow_deep, "lab: allow deep suspend (default off: it resets the M3)");
 static struct wakeup_source *lab_nosuspend_ws;
 
 static void lab_nosuspend_apply(void)
@@ -701,15 +711,16 @@ static const struct kernel_param_ops lab_nosuspend_ops = {
 	.get = param_get_bool,
 };
 module_param_cb(lab_nosuspend, &lab_nosuspend_ops, &lab_nosuspend, 0644);
-MODULE_PARM_DESC(lab_nosuspend, "lab: block system suspend (default on)");
+MODULE_PARM_DESC(lab_nosuspend, "lab: block system suspend (default off)");
 
 static int __init lab_nosuspend_init(void)
 {
 	lab_nosuspend_ws = wakeup_source_register(NULL, "dtt_lab_nosuspend_kernel");
 	lab_nosuspend_apply();
-	pr_info("lab nosuspend guard %s (wakeup source %s)\n",
+	pr_info("lab nosuspend guard %s (wakeup source %s), deep %s\n",
 		READ_ONCE(lab_nosuspend) ? "on: suspend returns -EBUSY" : "off",
-		lab_nosuspend_ws ? "held" : "unavailable");
+		!lab_nosuspend_ws ? "unavailable" : READ_ONCE(lab_nosuspend) ? "held" : "not held",
+		READ_ONCE(lab_allow_deep) ? "allowed" : "refused (-EBUSY)");
 	return 0;
 }
 late_initcall(lab_nosuspend_init);
@@ -725,6 +736,10 @@ int pm_suspend(suspend_state_t state)
 	if (READ_ONCE(lab_nosuspend)) {
 		pr_info_ratelimited("suspend entry (%s) refused: lab nosuspend guard (-EBUSY)\n",
 				    mem_sleep_labels[state]);
+		return -EBUSY;
+	}
+	if (state == PM_SUSPEND_MEM && !READ_ONCE(lab_allow_deep)) {
+		pr_info_ratelimited("suspend entry (deep) refused: it resets the M3; suspend.lab_allow_deep=1 to test it (-EBUSY)\n");
 		return -EBUSY;
 	}
 #endif

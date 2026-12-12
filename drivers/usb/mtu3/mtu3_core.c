@@ -731,6 +731,7 @@ static irqreturn_t mtu3_link_isr(struct mtu3 *mtu)
 	} else {
 		pm_runtime_get(mtu->dev);
 		mtu3_ep0_setup(mtu);
+		mtu3_host_hold(mtu, true, "link up");
 	}
 
 	return IRQ_HANDLED;
@@ -1047,6 +1048,17 @@ int ssusb_gadget_suspend(struct ssusb_mtk *ssusb, pm_message_t msg)
 	/* Perform soft disconnect for system suspend */
 	if (mtu->softconnect && !PMSG_IS_AUTO(msg))
 		mtu3_dev_on_off(mtu, 0);
+	/*
+	 * r7r: the link is gone now; a forced suspend (state written directly,
+	 * no wakeup_count) must not leave the host hold set across it.
+	 */
+	if (!PMSG_IS_AUTO(msg)) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&mtu->lock, flags);
+		mtu3_host_hold(mtu, false, "system suspend");
+		spin_unlock_irqrestore(&mtu->lock, flags);
+	}
 
 	mtu3_dev_suspend(mtu);
 	synchronize_irq(mtu->irq);
@@ -1064,8 +1076,11 @@ int ssusb_gadget_resume(struct ssusb_mtk *ssusb, pm_message_t msg)
 	mtu3_dev_resume(mtu);
 
 	/* Restore soft connect for system resume */
-	if (mtu->softconnect && !PMSG_IS_AUTO(msg))
+	if (mtu->softconnect && !PMSG_IS_AUTO(msg)) {
 		mtu3_dev_on_off(mtu, 1);
+		/* r7r: give a host time to enumerate before the next suspend. */
+		mtu3_resume_grace(mtu);
+	}
 
 	return 0;
 }

@@ -7,6 +7,7 @@
  * Author: Chunfeng Yun <chunfeng.yun@mediatek.com>
  */
 
+#include <linux/moduleparam.h>
 #include <linux/string_choices.h>
 #include "mtu3.h"
 #include "mtu3_trace.h"
@@ -705,6 +706,54 @@ static void mtu3_gadget_init_eps(struct mtu3 *mtu)
 	}
 }
 
+/*
+ * r7r: system suspend soft-disconnects the gadget (ssusb_gadget_suspend), so
+ * a phone that suspends while plugged into a host drops off USB until
+ * something else wakes it (r7p, 2026-12-12 18:12-18:26: adb gone for 14
+ * minutes in s2idle). Like stock, stay awake while a host uses the link:
+ *  - held from link up (bus reset at a known speed; only a host does that,
+ *    a wall charger never brings the link up), and again on bus resume;
+ *  - released on disconnect, link down and bus suspend. On the M3 VBUS is
+ *    forced valid (mediatek,force-vbus), so an unplug shows up as a bus
+ *    suspend (no SOFs), not as a disconnect; a host that suspends its port
+ *    releases it too.
+ *  - after each system resume, mtu3_usb_resume keeps the system up for
+ *    resume_grace_ms so a host (e.g. the one whose attach woke us through the
+ *    TCPC interrupt) can enumerate the gadget before the next suspend.
+ */
+static bool host_wakelock = true;
+module_param(host_wakelock, bool, 0644);
+MODULE_PARM_DESC(host_wakelock, "stay awake while a USB host has the gadget link up (default on)");
+static unsigned int resume_grace_ms = 3000;
+module_param(resume_grace_ms, uint, 0644);
+MODULE_PARM_DESC(resume_grace_ms, "stay awake this long after a system resume for a host to enumerate (default 3000)");
+
+/* Any context: IRQ handlers call it with mtu->lock held. */
+void mtu3_host_hold(struct mtu3 *mtu, bool hold, const char *why)
+{
+	if (!mtu->host_ws)
+		return;
+	if (hold && !READ_ONCE(host_wakelock))
+		hold = false;
+	if (hold == mtu->host_held)
+		return;
+	mtu->host_held = hold;
+	if (hold)
+		__pm_stay_awake(mtu->host_ws);
+	else
+		__pm_relax(mtu->host_ws);
+	dev_info(mtu->dev, "USB host %s: %s wakeup source mtu3_usb_host\n", why,
+		 hold ? "holding" : "released");
+}
+
+void mtu3_resume_grace(struct mtu3 *mtu)
+{
+	unsigned int ms = READ_ONCE(resume_grace_ms);
+
+	if (mtu->resume_ws && ms && READ_ONCE(host_wakelock))
+		pm_wakeup_ws_event(mtu->resume_ws, ms, false);
+}
+
 int mtu3_gadget_setup(struct mtu3 *mtu)
 {
 	mtu->g.ops = &mtu3_gadget_ops;
@@ -718,17 +767,31 @@ int mtu3_gadget_setup(struct mtu3 *mtu)
 
 	mtu3_gadget_init_eps(mtu);
 
+	mtu->host_ws = wakeup_source_register(mtu->dev, "mtu3_usb_host");
+	mtu->resume_ws = wakeup_source_register(mtu->dev, "mtu3_usb_resume");
+	if (!mtu->host_ws || !mtu->resume_ws)
+		dev_warn(mtu->dev, "USB host wakeup sources unavailable\n");
+
 	return usb_add_gadget_udc(mtu->dev, &mtu->g);
 }
 
 void mtu3_gadget_cleanup(struct mtu3 *mtu)
 {
 	usb_del_gadget_udc(&mtu->g);
+	if (mtu->host_held && mtu->host_ws)
+		__pm_relax(mtu->host_ws);
+	mtu->host_held = false;
+	wakeup_source_unregister(mtu->host_ws);
+	wakeup_source_unregister(mtu->resume_ws);
+	mtu->host_ws = NULL;
+	mtu->resume_ws = NULL;
 }
 
 void mtu3_gadget_resume(struct mtu3 *mtu)
 {
 	dev_dbg(mtu->dev, "gadget RESUME\n");
+	if (mtu->connected)
+		mtu3_host_hold(mtu, true, "bus resume");
 	if (mtu->async_callbacks && mtu->gadget_driver && mtu->gadget_driver->resume) {
 		spin_unlock(&mtu->lock);
 		mtu->gadget_driver->resume(&mtu->g);
@@ -740,6 +803,7 @@ void mtu3_gadget_resume(struct mtu3 *mtu)
 void mtu3_gadget_suspend(struct mtu3 *mtu)
 {
 	dev_dbg(mtu->dev, "gadget SUSPEND\n");
+	mtu3_host_hold(mtu, false, "bus suspend (host asleep or cable out)");
 	if (mtu->async_callbacks && mtu->gadget_driver && mtu->gadget_driver->suspend) {
 		spin_unlock(&mtu->lock);
 		mtu->gadget_driver->suspend(&mtu->g);
@@ -751,6 +815,7 @@ void mtu3_gadget_suspend(struct mtu3 *mtu)
 void mtu3_gadget_disconnect(struct mtu3 *mtu)
 {
 	dev_dbg(mtu->dev, "gadget DISCONNECT\n");
+	mtu3_host_hold(mtu, false, "disconnect");
 	if (mtu->async_callbacks && mtu->gadget_driver && mtu->gadget_driver->disconnect) {
 		spin_unlock(&mtu->lock);
 		mtu->gadget_driver->disconnect(&mtu->g);
