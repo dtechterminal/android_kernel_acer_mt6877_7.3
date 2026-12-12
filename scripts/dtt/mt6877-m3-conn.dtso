@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Acer M3 (MT6877) CONN/Wi-Fi consumer DT for the r7f Wi-Fi line.
+ *
+ * Apply to the migrated r7 board DTB with apply-m3-conn-dtb.sh, which runs
+ * fdtoverlay and checks the result. Labels resolve against the board DTB
+ * __symbols__ table.
+ *
+ * The board DT already carries the stock consys@18000000, wifi@18000000,
+ * consys_mem and wifi_mem nodes. They are kept as they are. This overlay adds
+ * only what the 7.3 kernel and the donor conninfra port need on top:
+ *
+ *  - A CONN genpd. With MTK_CONNINFRA_CLOCK_BUFFER_API_AVAILABLE, conninfra
+ *    powers CONN through runtime PM only, so consys needs power-domains. The
+ *    board scpsys is a plain syscon without #power-domain-cells. Following the
+ *    upstream layout, the power controller becomes a child of the SPM syscon,
+ *    and simple-mfd makes the parent populate it. mtk-pm-domains takes the SPM
+ *    regmap from the parent and the INFRA bus protection regmap from
+ *    access-controllers (mt6877 has a single INFRA block).
+ *  - pmic = <&main_pmic>. pmic_mng_get_regmap() casts drvdata to
+ *    struct mt6397_chip, so the property must name the MT6359 MFD, not the
+ *    board's "pmic" (mediatek,mt-pmic) node.
+ *  - VCN13/VCN18/VCN33 supplies as 7.3 mt6359-regulator of_match nodes under
+ *    main_pmic/regulators, the same container as the device-proven vemc rail.
+ *    VCN33_1/VCN33_2 keep their desc names because the *_bt/*_wifi no-op
+ *    rails resolve their parent by that name.
+ *  - connfem with no FEM child, which is the "no FEM" case.
+ */
+
+/dts-v1/;
+/plugin/;
+
+&scpsys {
+	compatible = "mediatek,mt6877-scpsys", "syscon", "simple-mfd";
+
+	m3_spm_pd: power-controller {
+		compatible = "mediatek,mt6877-power-controller";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		#power-domain-cells = <1>;
+		access-controllers = <&infracfg_ao_clk>;
+
+		/* MT6877_POWER_DOMAIN_CONN */
+		m3_conn_pd: power-domain@0 {
+			reg = <0>;
+			#power-domain-cells = <0>;
+		};
+	};
+};
+
+&main_pmic {
+	regulators {
+		/*
+		 * Late regulator cleanup must not cut these. Conninfra requests
+		 * exactly these voltages.
+		 */
+		m3_vcn13: ldo_vcn13 {
+			regulator-min-microvolt = <1300000>;
+			regulator-max-microvolt = <1300000>;
+			regulator-always-on;
+			regulator-boot-on;
+		};
+
+		m3_vcn18: ldo_vcn18 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-always-on;
+			regulator-boot-on;
+		};
+
+		m3_vcn33_1: ldo_vcn33_1 {
+			regulator-min-microvolt = <3300000>;
+			regulator-max-microvolt = <3300000>;
+			regulator-always-on;
+			regulator-boot-on;
+		};
+
+		m3_vcn33_2: ldo_vcn33_2 {
+			regulator-min-microvolt = <3300000>;
+			regulator-max-microvolt = <3300000>;
+			regulator-always-on;
+			regulator-boot-on;
+		};
+
+		m3_vcn33_1_bt: ldo_vcn33_1_bt {
+		};
+
+		m3_vcn33_1_wifi: ldo_vcn33_1_wifi {
+		};
+
+		m3_vcn33_2_wifi: ldo_vcn33_2_wifi {
+		};
+	};
+};
+
+&consys {
+	power-domains = <&m3_spm_pd 0>;
+	pmic = <&main_pmic>;
+	vcn13-supply = <&m3_vcn13>;
+	vcn18-supply = <&m3_vcn18>;
+	vcn33_1_bt-supply = <&m3_vcn33_1_bt>;
+	vcn33_1_wifi-supply = <&m3_vcn33_1_wifi>;
+	vcn33_2_wifi-supply = <&m3_vcn33_2_wifi>;
+};
+
+&{/} {
+	/*
+	 * The donor connfem module has no mt6877 match entry. The generic
+	 * compatible binds it. Without an epa_elna or sku child, probe ends with
+	 * "cfm_ctx is null", which means no FEM.
+	 */
+	connfem: connfem@18000000 {
+		compatible = "mediatek,mt6877-connfem", "mediatek,connfem";
+	};
+};
