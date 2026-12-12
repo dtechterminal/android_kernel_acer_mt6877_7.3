@@ -35,6 +35,13 @@ struct st7785m_panel {
 	/* Read after the last sleep-in; a wake must read the same values. */
 	u8 sleep_regs[4];
 	bool sleep_regs_valid;
+	/*
+	 * The first readback after a cold init or the LK handover: later
+	 * blanks must match it too, so a state lost while the panel was on
+	 * (ESD, a reset) is not taken as the new reference.
+	 */
+	u8 ref_regs[4];
+	bool ref_regs_valid;
 	ktime_t slpin_at;
 	/* One timing line per wake, printed by enable(). */
 	const char *wake_path;
@@ -270,6 +277,16 @@ static s64 st7785m_wait_until(ktime_t start, s64 us)
 }
 
 /* Reads the first @n of st7785m_state_regs (1 byte each). */
+static bool st7785m_state_differs(const u8 *a, const u8 *b, size_t n)
+{
+	size_t i;
+
+	for (i = 0; i < n; i++)
+		if ((a[i] ^ b[i]) & st7785m_state_masks[i])
+			return true;
+	return false;
+}
+
 static int st7785m_read_state(struct st7785m_panel *ctx, u8 *out, size_t n)
 {
 	size_t i;
@@ -375,7 +392,6 @@ static int st7785m_fast_wake(struct st7785m_panel *ctx)
 	size_t n = check > 1 ? ARRAY_SIZE(now) : 1;
 	ktime_t start = ktime_get();
 	ssize_t ret;
-	size_t i;
 
 	if (check) {
 		if (!ctx->sleep_regs_valid)
@@ -383,12 +399,10 @@ static int st7785m_fast_wake(struct st7785m_panel *ctx)
 		ret = st7785m_read_state(ctx, now, n);
 		if (ret)
 			return ret;
-		for (i = 0; i < n; i++) {
-			if ((now[i] ^ ctx->sleep_regs[i]) & st7785m_state_masks[i]) {
-				dev_warn(dev, "fast wake: panel lost its state: %*ph, after sleep-in %*ph\n",
-					 (int)n, now, (int)n, ctx->sleep_regs);
-				return -ESTALE;
-			}
+		if (st7785m_state_differs(now, ctx->sleep_regs, n)) {
+			dev_warn(dev, "fast wake: panel lost its state: %*ph, after sleep-in %*ph\n",
+				 (int)n, now, (int)n, ctx->sleep_regs);
+			return -ESTALE;
 		}
 	}
 	ctx->check_us = st7785m_us_since(start);
@@ -438,6 +452,7 @@ static int st7785m_do_prepare(struct drm_panel *panel)
 		ctx->handover = false;
 		ctx->low_id = st7785m_uses_low_id(ctx);
 		ctx->initialised = true;
+		ctx->ref_regs_valid = false;
 		ctx->wake_path = "adopt LK panel";
 		dev_info(dev, "adopting the bootloader-initialised panel\n");
 		return 0;
@@ -455,6 +470,7 @@ static int st7785m_do_prepare(struct drm_panel *panel)
 
 	ctx->initialised = false;
 	ctx->sleep_regs_valid = false;
+	ctx->ref_regs_valid = false;
 	ret = st7785m_cold_init(ctx);
 	if (!ret)
 		ctx->initialised = true;
@@ -493,9 +509,20 @@ static int st7785m_fast_sleep(struct st7785m_panel *ctx)
 	if (READ_ONCE(wake_check)) {
 		ret = st7785m_read_state(ctx, ctx->sleep_regs, ARRAY_SIZE(ctx->sleep_regs));
 		ctx->sleep_regs_valid = !ret;
-		if (ret)
+		if (ret) {
 			/* Not fatal: the next wake runs the cold init (or set wake_check=0). */
 			dev_warn(dev, "sleep-state readback failed: %d\n", ret);
+		} else if (!ctx->ref_regs_valid) {
+			memcpy(ctx->ref_regs, ctx->sleep_regs, sizeof(ctx->ref_regs));
+			ctx->ref_regs_valid = true;
+		} else if (st7785m_state_differs(ctx->sleep_regs, ctx->ref_regs,
+						 ARRAY_SIZE(ctx->ref_regs))) {
+			/* Lost while on: the next wake must not trust this state. */
+			dev_warn(dev, "panel state changed while on: %*ph, reference %*ph\n",
+				 (int)sizeof(ctx->sleep_regs), ctx->sleep_regs,
+				 (int)sizeof(ctx->ref_regs), ctx->ref_regs);
+			ctx->sleep_regs_valid = false;
+		}
 	}
 	return 0;
 }
