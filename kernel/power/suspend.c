@@ -24,6 +24,8 @@
 #include <linux/slab.h>
 #include <linux/export.h>
 #include <linux/suspend.h>
+#include <linux/pm_wakeup.h>
+#include <linux/moduleparam.h>
 #include <linux/syscore_ops.h>
 #include <linux/swait.h>
 #include <linux/ftrace.h>
@@ -658,12 +660,74 @@ static int enter_state(suspend_state_t state)
  * Check if the value of @state represents one of the supported states,
  * execute enter_state() and update system suspend statistics.
  */
+#ifdef CONFIG_M3_DIAG_RING
+/*
+ * Lab only (r7q): the Acer M3 hard-hangs in both deep and s2idle suspend
+ * (r7m, r7o, r7p). Until that is found, suspend is blocked from boot:
+ *  - a kernel wakeup source "dtt_lab_nosuspend_kernel" is held from a late
+ *    initcall, so a reader of /sys/power/wakeup_count (Android's suspend
+ *    service) blocks and never tries to suspend;
+ *  - pm_suspend() returns -EBUSY, which also stops a direct write to
+ *    /sys/power/state (and pm_test runs).
+ * suspend.lab_nosuspend=0 on the cmdline, or
+ * echo 0 > /sys/module/suspend/parameters/lab_nosuspend, releases both.
+ */
+static bool lab_nosuspend = true;
+static struct wakeup_source *lab_nosuspend_ws;
+
+static void lab_nosuspend_apply(void)
+{
+	if (!lab_nosuspend_ws)
+		return;
+	if (READ_ONCE(lab_nosuspend))
+		__pm_stay_awake(lab_nosuspend_ws);
+	else
+		__pm_relax(lab_nosuspend_ws);
+}
+
+static int lab_nosuspend_set(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_bool(val, kp);
+
+	if (ret)
+		return ret;
+	lab_nosuspend_apply();
+	pr_info("lab nosuspend guard %s\n", READ_ONCE(lab_nosuspend) ? "on" : "off");
+	return 0;
+}
+
+static const struct kernel_param_ops lab_nosuspend_ops = {
+	.set = lab_nosuspend_set,
+	.get = param_get_bool,
+};
+module_param_cb(lab_nosuspend, &lab_nosuspend_ops, &lab_nosuspend, 0644);
+MODULE_PARM_DESC(lab_nosuspend, "lab: block system suspend (default on)");
+
+static int __init lab_nosuspend_init(void)
+{
+	lab_nosuspend_ws = wakeup_source_register(NULL, "dtt_lab_nosuspend_kernel");
+	lab_nosuspend_apply();
+	pr_info("lab nosuspend guard %s (wakeup source %s)\n",
+		READ_ONCE(lab_nosuspend) ? "on: suspend returns -EBUSY" : "off",
+		lab_nosuspend_ws ? "held" : "unavailable");
+	return 0;
+}
+late_initcall(lab_nosuspend_init);
+#endif
+
 int pm_suspend(suspend_state_t state)
 {
 	int error;
 
 	if (state <= PM_SUSPEND_ON || state >= PM_SUSPEND_MAX)
 		return -EINVAL;
+#ifdef CONFIG_M3_DIAG_RING
+	if (READ_ONCE(lab_nosuspend)) {
+		pr_info_ratelimited("suspend entry (%s) refused: lab nosuspend guard (-EBUSY)\n",
+				    mem_sleep_labels[state]);
+		return -EBUSY;
+	}
+#endif
 
 	pr_info("suspend entry (%s)\n", mem_sleep_labels[state]);
 	error = enter_state(state);
