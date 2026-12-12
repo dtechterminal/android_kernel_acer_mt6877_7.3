@@ -11,6 +11,7 @@
 #include <linux/suspend.h>
 #include <trace/events/power.h>
 #include <linux/wakeup_reason.h>
+#include <linux/m3_pm_crumb.h>	/* lab: suspend/resume breadcrumbs (r7p) */
 
 static LIST_HEAD(syscore_list);
 static DEFINE_MUTEX(syscore_lock);

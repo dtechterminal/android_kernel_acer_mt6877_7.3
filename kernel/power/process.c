@@ -21,6 +21,7 @@
 #include <linux/cpuset.h>
 
 #include <trace/hooks/power.h>
+#include <linux/m3_pm_crumb.h>	/* lab: suspend/resume breadcrumbs (r7p) */
 
 /*
  * Timeout for stopping processes

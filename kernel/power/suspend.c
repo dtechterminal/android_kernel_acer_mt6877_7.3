@@ -34,6 +34,7 @@
 #include <linux/wakeup_reason.h>
 
 #include "power.h"
+#include <linux/m3_pm_crumb.h>	/* lab: suspend/resume breadcrumbs (r7p) */
 
 const char * const pm_labels[] = {
 	[PM_SUSPEND_TO_IDLE] = "freeze",

@@ -23,6 +23,7 @@
 #include <asm/irq_regs.h>
 
 #include "tick-internal.h"
+#include <linux/m3_pm_crumb.h>	/* lab: suspend/resume breadcrumbs (r7p) */
 
 /*
  * Tick devices

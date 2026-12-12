@@ -43,6 +43,7 @@
 #include <trace/events/cpuhp.h>
 
 #include "smpboot.h"
+#include <linux/m3_pm_crumb.h>	/* lab: suspend/resume breadcrumbs (r7p) */
 
 /**
  * struct cpuhp_cpu_state - Per cpu hotplug state storage

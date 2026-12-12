@@ -72,6 +72,8 @@
 #define pr_fmt(fmt) "m3_diag_ring: " fmt
 
 #include <linux/m3_trace.h>
+#include <linux/m3_pm_crumb.h>
+#include <linux/suspend.h>
 #include <linux/bio.h>
 #include <linux/blkdev.h>
 #include <linux/crc32.h>
@@ -829,6 +831,59 @@ static void sync_batch(struct work_struct *work)
 #define CRUMB_PERIOD_NS	(100 * NSEC_PER_MSEC)
 static DEFINE_PER_CPU(struct hrtimer, crumb_timer);
 
+/*
+ * r7p: suspend/resume steps (include/linux/m3_pm_crumb.h). The heartbeat
+ * pauses while a transition runs, so the last step stays in NONRST_REG.
+ */
+static bool pm_crumb = true;
+module_param(pm_crumb, bool, 0644);
+MODULE_PARM_DESC(pm_crumb, "with crumb=1: write each suspend/resume phase and device callback to NONRST_REG (default on)");
+static bool pm_busy;
+static u8 pm_cur_phase;
+
+/* Index = phase id in the crumb. The dpm_* ids stay below 16 (device crumbs carry 4 bits). */
+static const char * const m3_pm_phase_names[] = {
+	"?", "freeze_processes", "dpm_prepare", "dpm_suspend", "dpm_suspend_late",
+	"dpm_suspend_noirq", "syscore_suspend", "CPU_OFF", "machine_suspend",
+	"timekeeping_freeze", "CPU_ON", "syscore_resume", "dpm_resume_noirq",
+	"dpm_resume_early", "dpm_resume", "dpm_complete", "thaw_processes",
+	"suspend_enter", "sync_filesystems", "console_resume_all",
+};
+
+static bool pm_crumb_on(void)
+{
+	return crumb && rgu && READ_ONCE(pm_crumb);
+}
+
+void m3_pm_phase(const char *action, int val, bool start)
+{
+	unsigned int i;
+
+	if (!pm_crumb_on())
+		return;
+	for (i = 1; i < ARRAY_SIZE(m3_pm_phase_names); i++)
+		if (!strcmp(action, m3_pm_phase_names[i]))
+			break;
+	if (i == ARRAY_SIZE(m3_pm_phase_names))
+		i = 0;
+	if (start)
+		WRITE_ONCE(pm_cur_phase, i);
+	writel(4U << 28 | (i & 0xff) << 20 | (start ? BIT(19) : 0) | ((u32)val & 0x7ffff),
+	       rgu + 0x20);
+}
+
+void m3_pm_dev(const struct device *dev, bool start, int error)
+{
+	const char *name;
+	u32 state = start ? 3 : error ? 6 : 5;
+
+	if (!pm_crumb_on() || !dev)
+		return;
+	name = dev_name(dev);
+	writel(state << 28 | (READ_ONCE(pm_cur_phase) & 0xf) << 24 |
+	       (zcrc(name, strlen(name)) & 0xffffff), rgu + 0x20);
+}
+
 static void crumb_write(u32 state)
 {
 	u64 t = ktime_get_boottime_ns() / (10 * NSEC_PER_MSEC);
@@ -840,7 +895,8 @@ static void crumb_write(u32 state)
 
 static enum hrtimer_restart crumb_beat(struct hrtimer *t)
 {
-	crumb_write(1);
+	if (!READ_ONCE(pm_busy))
+		crumb_write(1);
 	hrtimer_forward_now(t, ns_to_ktime(CRUMB_PERIOD_NS));
 	return HRTIMER_RESTART;
 }
@@ -968,6 +1024,23 @@ static struct notifier_block ring_reboot_nb = {
 	.priority = 1,
 };
 
+static int crumb_pm(struct notifier_block *nb, unsigned long action, void *data)
+{
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+		WRITE_ONCE(pm_busy, pm_crumb_on());
+		break;
+	case PM_POST_SUSPEND:
+		WRITE_ONCE(pm_busy, false);
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block crumb_pm_nb = {
+	.notifier_call = crumb_pm,
+};
+
 static int __init m3_diag_ring_init(void)
 {
 	struct device_node *np;
@@ -998,7 +1071,9 @@ static int __init m3_diag_ring_init(void)
 		atomic_notifier_chain_register(&panic_notifier_list, &crumb_panic_nb);
 		register_restart_handler(&crumb_restart_nb);
 		on_each_cpu(crumb_start, NULL, 1);
-		pr_info("NONRST_REG breadcrumbs every 100 ms on %u CPUs\n", num_online_cpus());
+		register_pm_notifier(&crumb_pm_nb);
+		pr_info("NONRST_REG breadcrumbs every 100 ms on %u CPUs, suspend/resume steps %s\n",
+			num_online_cpus(), pm_crumb ? "on" : "off");
 	}
 	mutex_lock(&ring_lock);
 	prev_pstore();

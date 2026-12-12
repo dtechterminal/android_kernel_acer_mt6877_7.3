@@ -42,6 +42,7 @@
 
 #include "../base.h"
 #include "power.h"
+#include <linux/m3_pm_crumb.h>	/* lab: suspend/resume breadcrumbs (r7p) */
 
 #undef MODULE_PARAM_PREFIX
 #define MODULE_PARAM_PREFIX "pm."
