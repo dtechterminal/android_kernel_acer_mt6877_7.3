@@ -21,6 +21,7 @@
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
 #include <linux/tpd_m3.h>
+#include <linux/ktime.h>
 #include <linux/workqueue.h>
 
 #define FT6426_I2C_ADDR			0x38
@@ -135,6 +136,8 @@ struct ft6426 {
 	struct ft6426_contact last_contact;
 	struct drm_panel_follower panel_follower;
 	struct work_struct panel_id_work;
+	/* r7o: the touch wake after the panel's prepare, off the modeset path. */
+	struct work_struct display_on_work;
 	struct delayed_work esd_work;
 	struct delayed_work prc_work;
 	struct mutex power_lock;
@@ -996,14 +999,45 @@ static int ft6426_set_display_off(struct drm_panel_follower *follower,
 	return ret;
 }
 
+static void ft6426_display_on_work(struct work_struct *work)
+{
+	struct ft6426 *ts = container_of(work, struct ft6426, display_on_work);
+	ktime_t start = ktime_get();
+	int ret;
+
+	ret = ft6426_set_display_off(&ts->panel_follower, false);
+	dev_info(&ts->input->dev, "touch on after panel prepare: %d in %lld ms\n", ret,
+		 ktime_ms_delta(ktime_get(), start));
+}
+
+/*
+ * r7o: drm_panel_prepare() calls this inside the display modeset. The touch
+ * wake is a reset, msleep(200) and the chip-ID read (~208 ms on the phone),
+ * so it runs from a work item and the modeset does not wait for it. The
+ * work only changes state under power_lock; unpreparing and system suspend
+ * flush it first, so the order of display on/off is kept.
+ */
 static int ft6426_panel_prepared(struct drm_panel_follower *follower)
 {
-	return ft6426_set_display_off(follower, false);
+	struct ft6426 *ts = container_of(follower, struct ft6426, panel_follower);
+
+	queue_work(system_highpri_wq, &ts->display_on_work);
+	return 0;
 }
 
 static int ft6426_panel_unpreparing(struct drm_panel_follower *follower)
 {
+	struct ft6426 *ts = container_of(follower, struct ft6426, panel_follower);
+
+	flush_work(&ts->display_on_work);
 	return ft6426_set_display_off(follower, true);
+}
+
+static void ft6426_cancel_display_on(void *data)
+{
+	struct ft6426 *ts = data;
+
+	cancel_work_sync(&ts->display_on_work);
 }
 
 static const struct drm_panel_follower_funcs ft6426_panel_ops = {
@@ -1021,6 +1055,9 @@ static int __maybe_unused tpd_suspend(struct device *dev)
 	struct ft6426 *ts = dev_get_drvdata(dev);
 	int ret;
 
+	/* A queued touch wake runs (and finds the system going down) first. */
+	if (ts->display_on_work.func)
+		flush_work(&ts->display_on_work);
 	mutex_lock(&ts->power_lock);
 	ts->device_asleep = true;
 	ret = ft6426_update_power(ts);
@@ -1701,6 +1738,11 @@ static int fts_ts_probe(struct i2c_client *client)
 	if (drm_is_panel_follower(dev)) {
 		ts->panel_follower.funcs = &ft6426_panel_ops;
 		ts->display_off = true;
+		INIT_WORK(&ts->display_on_work, ft6426_display_on_work);
+		/* Registered first, so it runs after the follower is removed. */
+		ret = devm_add_action_or_reset(dev, ft6426_cancel_display_on, ts);
+		if (ret)
+			return ret;
 		ret = drm_panel_add_follower(dev, &ts->panel_follower);
 		if (ret)
 			return dev_err_probe(dev, ret, "cannot follow panel\n");
@@ -1710,6 +1752,7 @@ static int fts_ts_probe(struct i2c_client *client)
 			return ret;
 
 		/* A prepared panel has already called our prepare hook. */
+		flush_work(&ts->display_on_work);
 		mutex_lock(&ts->power_lock);
 		ret = ft6426_update_power(ts);
 		mutex_unlock(&ts->power_lock);
