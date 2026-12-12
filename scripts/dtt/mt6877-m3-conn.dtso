@@ -25,6 +25,11 @@
  *    VCN33_1/VCN33_2 keep their desc names because the *_bt/*_wifi no-op
  *    rails resolve their parent by that name.
  *  - connfem with no FEM child, which is the "no FEM" case.
+ *
+ * apply-m3-conn-dtb.sh also deletes the stock consys clocks/clock-names
+ * (<&scpsys 7>, which has no provider), because an overlay cannot delete
+ * properties. With scpsys a simple-mfd, that phandle made fw_devlink defer
+ * consys for good.
  */
 
 /dts-v1/;
