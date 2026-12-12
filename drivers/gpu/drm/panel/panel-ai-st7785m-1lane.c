@@ -11,6 +11,8 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/iio/consumer.h>
+#include <linux/kernel.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -23,6 +25,21 @@ struct st7785m_panel {
 	struct iio_channel *touch_id;
 	/* LK left the panel initialised and showing its logo (D70). */
 	bool handover;
+	/*
+	 * r7o fast wake. The panel has power, is out of reset and holds the
+	 * init table's state: a blank only puts it to sleep (sleep-in), and
+	 * the next prepare wakes it with sleep-out and display-on.
+	 */
+	bool initialised;
+	bool low_id;
+	/* Read after the last sleep-in; a wake must read the same values. */
+	u8 sleep_regs[4];
+	bool sleep_regs_valid;
+	ktime_t slpin_at;
+	/* One timing line per wake, printed by enable(). */
+	const char *wake_path;
+	int fast_err;
+	s64 prepare_us, check_us, gap_us, slpout_us;
 #if IS_ENABLED(CONFIG_DRM_PANEL_AI_ST7785M_M3_LAB)
 	struct mutex lab_lock;
 	char lab_last[160];
@@ -34,6 +51,54 @@ struct st7785m_panel {
 static bool handover = true;
 module_param(handover, bool, 0444);
 MODULE_PARM_DESC(handover, "Adopt a panel the bootloader initialised (default: on)");
+
+/*
+ * r7o fast wake. Stock (Acer's values, kept by the 4.19 recreation) reset
+ * and fully re-initialised the panel on every wake: about 690 ms of fixed
+ * sleeps per unblank. The ST7789-class datasheet only needs 5 ms after
+ * sleep-in before the next command, 120 ms from sleep-in to sleep-out and
+ * 120 ms from sleep-out to display-on (to be safe; the hard minimum for the
+ * next command is 5 ms). The panel keeps its registers and GRAM in sleep.
+ */
+static bool fast_wake = true;
+module_param(fast_wake, bool, 0644);
+MODULE_PARM_DESC(fast_wake,
+		 "Blank with sleep-in only and wake with sleep-out + display-on (default: on); off: stock reset and full init on every wake");
+
+static unsigned int wake_check = 2;
+module_param(wake_check, uint, 0644);
+MODULE_PARM_DESC(wake_check,
+		 "Readback before a fast wake, against the values read after sleep-in: 0 none, 1 power mode (0Ah), 2 power mode, MADCTL, COLMOD and signal mode (default)");
+
+static unsigned int slpout_ms = 120;
+module_param(slpout_ms, uint, 0644);
+MODULE_PARM_DESC(slpout_ms, "Fast wake: sleep-out to display-on, ms (default 120, max 500)");
+
+static unsigned int enable_delay_ms;
+module_param(enable_delay_ms, uint, 0644);
+MODULE_PARM_DESC(enable_delay_ms,
+		 "Delay at the start of enable(), ms (stock 100; default 0, max 500)");
+
+/* Datasheet: sleep-in to the next sleep-out. */
+#define ST7785M_SLPIN_TO_SLPOUT_US	120000
+/* Datasheet: sleep-in to the next command. */
+#define ST7785M_SLPIN_SETTLE_US		5000
+
+/*
+ * RDDPM, RDDMADCTL, RDDCOLMOD, RDDSM: retained in sleep, back to the power-on
+ * defaults (08 00 66 00 on the ST7789 class) after a power loss or reset. The
+ * init tables set COLMOD and turn the TE line on, so a lost state reads
+ * differently. Only the stored bits are compared: RDDPM D1-D0 are unused, and
+ * RDDSM D5-D2 report the live RGB-interface signals (video runs when the
+ * blank reads them, not when the wake does), so only its TE bits D7-D6 count.
+ */
+static const u8 st7785m_state_regs[] = {
+	MIPI_DCS_GET_POWER_MODE,
+	MIPI_DCS_GET_ADDRESS_MODE,
+	MIPI_DCS_GET_PIXEL_FORMAT,
+	MIPI_DCS_GET_SIGNAL_MODE,
+};
+static const u8 st7785m_state_masks[] = { 0xfc, 0xff, 0xff, 0xc0 };
 
 struct st7785m_command {
 	bool generic;
@@ -188,30 +253,58 @@ static bool st7785m_bootloader_left_on(struct gpio_desc *reset)
 	return drawn && gpiod_get_value_cansleep(reset) == 0;
 }
 
-static int st7785m_do_prepare(struct drm_panel *panel)
+static s64 st7785m_us_since(ktime_t start)
+{
+	return ktime_us_delta(ktime_get(), start);
+}
+
+/* Sleeps for the part of @us not yet spent since @start; returns that part. */
+static s64 st7785m_wait_until(ktime_t start, s64 us)
+{
+	s64 left = us - st7785m_us_since(start);
+
+	if (left <= 0)
+		return 0;
+	usleep_range(left, left + 500);
+	return left;
+}
+
+/* Reads the first @n of st7785m_state_regs (1 byte each). */
+static int st7785m_read_state(struct st7785m_panel *ctx, u8 *out, size_t n)
+{
+	size_t i;
+	ssize_t ret;
+
+	ret = mipi_dsi_set_maximum_return_packet_size(ctx->dsi, 1);
+	if (ret < 0)
+		return ret;
+	for (i = 0; i < n; i++) {
+		ret = mipi_dsi_dcs_read(ctx->dsi, st7785m_state_regs[i], &out[i], 1);
+		if (ret < 0)
+			return ret;
+		if (ret != 1)
+			return -EPROTO;
+	}
+	return 0;
+}
+
+/*
+ * The stock cold init: reset, sleep-out and the full table. Acer's delays
+ * are kept as they are here; this path now runs only on the first wake
+ * without a bootloader handover, after a failed fast blank or wake, or with
+ * fast_wake off.
+ */
+static int st7785m_cold_init(struct st7785m_panel *ctx)
 {
 	static const u8 wake[] = { MIPI_DCS_EXIT_SLEEP_MODE, 0 };
-	struct st7785m_panel *ctx = to_st7785m(panel);
 	struct device *dev = &ctx->dsi->dev;
 	const struct st7785m_command *commands;
 	struct gpio_desc *reset;
 	size_t count;
 	int ret;
 
-	/*
-	 * The first prepare after boot adopts LK's panel: it is out of reset,
-	 * awake and initialised with the same stock tables, and the display
-	 * path keeps scanning out its logo. Resetting it here would blank the
-	 * screen for about half a second before the shell's first frame, which
-	 * is the same logo. Later prepares (after unprepare) run in full.
-	 */
-	if (ctx->handover) {
-		ctx->handover = false;
-		dev_info(dev, "adopting the bootloader-initialised panel\n");
-		return 0;
-	}
-
-	if (st7785m_uses_low_id(ctx)) {
+	ctx->low_id = st7785m_uses_low_id(ctx);
+	if (ctx->low_id) {
 		commands = st7785m_low_id;
 		count = ARRAY_SIZE(st7785m_low_id);
 	} else {
@@ -263,6 +356,150 @@ reset_on_gpio_error:
 	return ret;
 }
 
+/*
+ * Fast wake from a fast blank: check that the panel still holds the state it
+ * had after sleep-in (a lost supply or a reset brings back the power-on
+ * defaults), then sleep-out and display-on. Any error falls back to the cold
+ * init. Runs in command mode, before the video stream starts.
+ */
+static int st7785m_fast_wake(struct st7785m_panel *ctx)
+{
+	/* The init tables' own shapes: DM=00 while waking, 11/29/2c with a pad byte. */
+	static const u8 ramctrl[] = { 0xb0, 0x00, ST7785M_RAMCTRL_STOCK };
+	static const u8 slpout[] = { MIPI_DCS_EXIT_SLEEP_MODE, 0x00 };
+	static const u8 dispon[] = { MIPI_DCS_SET_DISPLAY_ON, 0x00 };
+	static const u8 ramwr[] = { MIPI_DCS_WRITE_MEMORY_START, 0x00 };
+	struct device *dev = &ctx->dsi->dev;
+	u8 now[ARRAY_SIZE(st7785m_state_regs)];
+	unsigned int check = READ_ONCE(wake_check);
+	size_t n = check > 1 ? ARRAY_SIZE(now) : 1;
+	ktime_t start = ktime_get();
+	ssize_t ret;
+	size_t i;
+
+	if (check) {
+		if (!ctx->sleep_regs_valid)
+			return -ENODATA;
+		ret = st7785m_read_state(ctx, now, n);
+		if (ret)
+			return ret;
+		for (i = 0; i < n; i++) {
+			if ((now[i] ^ ctx->sleep_regs[i]) & st7785m_state_masks[i]) {
+				dev_warn(dev, "fast wake: panel lost its state: %*ph, after sleep-in %*ph\n",
+					 (int)n, now, (int)n, ctx->sleep_regs);
+				return -ESTALE;
+			}
+		}
+	}
+	ctx->check_us = st7785m_us_since(start);
+
+	ctx->gap_us = st7785m_wait_until(ctx->slpin_at, ST7785M_SLPIN_TO_SLPOUT_US);
+
+	ret = mipi_dsi_generic_write(ctx->dsi, ramctrl, sizeof(ramctrl));
+	if (ret < 0)
+		return ret;
+	ret = mipi_dsi_dcs_write_buffer(ctx->dsi, slpout, sizeof(slpout));
+	if (ret < 0)
+		return ret;
+	ctx->slpout_us = st7785m_wait_until(ktime_get(),
+					    min(READ_ONCE(slpout_ms), 500U) * USEC_PER_MSEC);
+
+	ret = mipi_dsi_dcs_write_buffer(ctx->dsi, dispon, sizeof(dispon));
+	if (ret < 0)
+		return ret;
+	/* The high-ID table ends with RAMWR after display-on; the low one does not. */
+	if (!ctx->low_id) {
+		ret = mipi_dsi_dcs_write_buffer(ctx->dsi, ramwr, sizeof(ramwr));
+		if (ret < 0)
+			return ret;
+	}
+	return 0;
+}
+
+static int st7785m_do_prepare(struct drm_panel *panel)
+{
+	struct st7785m_panel *ctx = to_st7785m(panel);
+	struct device *dev = &ctx->dsi->dev;
+	int ret;
+
+	ctx->fast_err = 0;
+	ctx->check_us = 0;
+	ctx->gap_us = 0;
+	ctx->slpout_us = 0;
+
+	/*
+	 * The first prepare after boot adopts LK's panel: it is out of reset,
+	 * awake and initialised with the same stock tables, and the display
+	 * path keeps scanning out its logo. Resetting it here would blank the
+	 * screen for about half a second before the shell's first frame, which
+	 * is the same logo. Later prepares wake it from sleep or run in full.
+	 */
+	if (ctx->handover) {
+		ctx->handover = false;
+		ctx->low_id = st7785m_uses_low_id(ctx);
+		ctx->initialised = true;
+		ctx->wake_path = "adopt LK panel";
+		dev_info(dev, "adopting the bootloader-initialised panel\n");
+		return 0;
+	}
+
+	if (READ_ONCE(fast_wake) && ctx->initialised) {
+		ret = st7785m_fast_wake(ctx);
+		if (!ret) {
+			ctx->wake_path = "fast: sleep-out";
+			return 0;
+		}
+		ctx->fast_err = ret;
+		dev_warn(dev, "fast wake failed (%d): reset and full init\n", ret);
+	}
+
+	ctx->initialised = false;
+	ctx->sleep_regs_valid = false;
+	ret = st7785m_cold_init(ctx);
+	if (!ret)
+		ctx->initialised = true;
+	ctx->wake_path = ctx->fast_err ? "cold after fast-wake error" : "cold: reset and full init";
+	return ret;
+}
+
+/*
+ * Fast blank: display-off and sleep-in, panel left powered and out of reset.
+ * The readback after sleep-in is what the next wake compares against.
+ * Returns the DSI error if a command failed; the caller then completes the
+ * stock reset path.
+ */
+static int st7785m_fast_sleep(struct st7785m_panel *ctx)
+{
+	struct device *dev = &ctx->dsi->dev;
+	int ret;
+
+	ctx->sleep_regs_valid = false;
+	ret = mipi_dsi_dcs_set_display_off(ctx->dsi);
+	if (ret < 0) {
+		/* As stock (03310d7ca): no sleep-in after a failed display-off. */
+		dev_warn(dev, "display-off command failed: %d\n", ret);
+		return ret;
+	}
+	/* One frame for display-off to take effect (stock waited 50 ms). */
+	usleep_range(20000, 21000);
+	ret = mipi_dsi_dcs_enter_sleep_mode(ctx->dsi);
+	if (ret < 0) {
+		dev_warn(dev, "enter-sleep command failed: %d\n", ret);
+		return ret;
+	}
+	ctx->slpin_at = ktime_get();
+	usleep_range(ST7785M_SLPIN_SETTLE_US, ST7785M_SLPIN_SETTLE_US + 500);
+
+	if (READ_ONCE(wake_check)) {
+		ret = st7785m_read_state(ctx, ctx->sleep_regs, ARRAY_SIZE(ctx->sleep_regs));
+		ctx->sleep_regs_valid = !ret;
+		if (ret)
+			/* Not fatal: the next wake runs the cold init (or set wake_check=0). */
+			dev_warn(dev, "sleep-state readback failed: %d\n", ret);
+	}
+	return 0;
+}
+
 static int st7785m_do_unprepare(struct drm_panel *panel)
 {
 	struct st7785m_panel *ctx = to_st7785m(panel);
@@ -271,6 +508,22 @@ static int st7785m_do_unprepare(struct drm_panel *panel)
 	int ret;
 
 	ctx->handover = false;
+	/*
+	 * Fast blank only for a normal blank of an initialised panel. Shutdown
+	 * and reboot keep the stock sequence and leave the panel in reset.
+	 */
+	if (READ_ONCE(fast_wake) && ctx->initialised && system_state == SYSTEM_RUNNING) {
+		ret = st7785m_fast_sleep(ctx);
+		if (!ret)
+			return 0;
+		/* The panel state is unknown: finish as stock, with the reset. */
+		ctx->initialised = false;
+		msleep(150);
+		goto hold_reset;
+	}
+
+	ctx->initialised = false;
+	ctx->sleep_regs_valid = false;
 	ret = mipi_dsi_dcs_set_display_off(ctx->dsi);
 	if (ret < 0)
 		dev_warn(dev, "display-off command failed: %d\n", ret);
@@ -282,6 +535,7 @@ static int st7785m_do_unprepare(struct drm_panel *panel)
 	}
 	msleep(150);
 
+hold_reset:
 	/* Reset holds the panel off even if a DSI command failed. */
 	reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
 	if (IS_ERR(reset))
@@ -296,26 +550,40 @@ static int st7785m_do_unprepare(struct drm_panel *panel)
 static int st7785m_prepare(struct drm_panel *panel)
 {
 	struct st7785m_panel *ctx = to_st7785m(panel);
-	bool adopt = ctx->handover;
+	ktime_t start = ktime_get();
 	int ret;
 
 	ret = st7785m_do_prepare(panel);
-	dev_info(panel->dev, "st7785m: prepare (%s): %d\n",
-		 adopt ? "adopt LK panel" : "reset and full init", ret);
+	ctx->prepare_us = st7785m_us_since(start);
+	dev_dbg(panel->dev, "st7785m: prepare (%s): %d in %lld us\n",
+		ctx->wake_path, ret, ctx->prepare_us);
+	if (ret)
+		dev_err(panel->dev, "st7785m: prepare (%s): %d after %lld ms\n",
+			ctx->wake_path, ret, ctx->prepare_us / USEC_PER_MSEC);
 	return ret;
 }
 
 static int st7785m_unprepare(struct drm_panel *panel)
 {
+	struct st7785m_panel *ctx = to_st7785m(panel);
+	ktime_t start = ktime_get();
 	int ret = st7785m_do_unprepare(panel);
 
-	dev_info(panel->dev, "st7785m: unprepare (sleep in, reset held): %d\n", ret);
+	if (ctx->initialised)
+		dev_info(panel->dev,
+			 "st7785m: blank: sleep-in, reset released (fast wake armed, readback %*ph%s): %d in %lld ms\n",
+			 ctx->sleep_regs_valid ? (int)sizeof(ctx->sleep_regs) : 0, ctx->sleep_regs,
+			 ctx->sleep_regs_valid ? "" : "none", ret,
+			 st7785m_us_since(start) / USEC_PER_MSEC);
+	else
+		dev_info(panel->dev, "st7785m: blank: sleep-in, reset held (stock): %d in %lld ms\n",
+			 ret, st7785m_us_since(start) / USEC_PER_MSEC);
 	return ret;
 }
 
 static int st7785m_disable(struct drm_panel *panel)
 {
-	dev_info(panel->dev, "st7785m: disable: 0\n");
+	dev_dbg(panel->dev, "st7785m: disable: 0\n");
 	return 0;
 }
 
@@ -323,6 +591,8 @@ static int st7785m_enable(struct drm_panel *panel)
 {
 	static const u8 ramctrl[] = { 0xb0, 0x00, ST7785M_RAMCTRL_RGB };
 	struct st7785m_panel *ctx = to_st7785m(panel);
+	unsigned int delay = min(READ_ONCE(enable_delay_ms), 500U);
+	ktime_t start = ktime_get();
 	ssize_t ret;
 
 	if (!panel->prepared) {
@@ -330,20 +600,32 @@ static int st7785m_enable(struct drm_panel *panel)
 		return -EIO;
 	}
 
-	msleep(100);
+	/*
+	 * Stock waited 100 ms here, after the table's display-on and before
+	 * the backlight. Nothing on the panel side needs it: display-on is
+	 * done when prepare() returns (both paths), video runs by now, and the
+	 * backlight stays at 0 until the shell has its first frame back from
+	 * the modeset. Kept as a knob (enable_delay_ms) for the device check.
+	 */
+	if (delay)
+		msleep(delay);
 	/*
 	 * Video mode runs by now, so the panel has a timing source: switch
-	 * it from stock DM=00 (tables and LK's init) to DM=01 here, on every
-	 * enable; mtk_dsi sends it between two video frames.
+	 * it from stock DM=00 (tables, LK's init and the fast wake) to DM=01
+	 * here, on every enable; mtk_dsi sends it between two video frames.
 	 */
 	ret = mipi_dsi_generic_write(ctx->dsi, ramctrl, sizeof(ramctrl));
 	if (ret < 0)
 		dev_warn(panel->dev, "RAMCTRL DM=01 failed: %zd; panel scans on its own clock\n",
 			 ret);
-	else
-		dev_info(panel->dev, "st7785m: RAMCTRL b0 %02x, scan follows the host\n",
-			 ST7785M_RAMCTRL_RGB);
-	dev_info(panel->dev, "st7785m: enable: 0 (RAMCTRL %zd)\n", ret < 0 ? ret : 0);
+	/* r7o: the one panel timing line per wake. */
+	dev_info(panel->dev,
+		 "st7785m: wake (%s): prepare %lld ms [readback %lld us, sleep-in gap %lld ms, sleep-out wait %lld ms%s], enable %lld ms (RAMCTRL b0 %02x: %zd)\n",
+		 ctx->wake_path, ctx->prepare_us / USEC_PER_MSEC, ctx->check_us,
+		 ctx->gap_us / USEC_PER_MSEC, ctx->slpout_us / USEC_PER_MSEC,
+		 ctx->fast_err ? ", fast wake failed" : "",
+		 st7785m_us_since(start) / USEC_PER_MSEC, ST7785M_RAMCTRL_RGB,
+		 ret < 0 ? ret : 0);
 	return 0;
 }
 
@@ -617,6 +899,12 @@ static ssize_t panel_mode_show(struct device *dev, struct device_attribute *attr
 			     ctx->dsi->mode_flags & MIPI_DSI_MODE_VIDEO ? "video" : "command");
 	off += sysfs_emit_at(buf, off, "prepared %d handover-pending %d lab-c6 %d\n",
 			     ctx->panel.prepared, ctx->handover, ctx->lab_c6);
+	off += sysfs_emit_at(buf, off,
+			     "fast_wake %d initialised %d low_id %d sleep-readback %*ph%s (wake_check %u)\n",
+			     fast_wake, ctx->initialised, ctx->low_id,
+			     ctx->sleep_regs_valid ? (int)sizeof(ctx->sleep_regs) : 0,
+			     ctx->sleep_regs, ctx->sleep_regs_valid ? "" : "none",
+			     wake_check);
 	mutex_lock(&ctx->lab_lock);
 	off = st7785m_lab_emit_read(ctx, buf, off, "RDDPM", MIPI_DCS_GET_POWER_MODE, 1);
 	off = st7785m_lab_emit_read(ctx, buf, off, "RDDMADCTL", MIPI_DCS_GET_ADDRESS_MODE, 1);

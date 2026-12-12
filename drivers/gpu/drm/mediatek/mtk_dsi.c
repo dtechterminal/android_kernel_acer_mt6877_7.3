@@ -8,6 +8,7 @@
 #include <linux/component.h>
 #include <linux/iopoll.h>
 #include <linux/irq.h>
+#include <linux/ktime.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/phy/phy.h>
@@ -708,6 +709,7 @@ static void mtk_dsi_config_shadow(struct mtk_dsi *dsi)
 static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 {
 	struct device *dev = dsi->host.dev;
+	ktime_t start = ktime_get();
 	int ret;
 	u32 bit_per_pixel;
 
@@ -762,7 +764,7 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 	mtk_dsi_config_vdo_timing(dsi);
 	mtk_dsi_set_interrupt_enable(dsi);
 
-	dev_info(dev, "DSI power on: 0\n");
+	dev_info(dev, "DSI power on: 0 in %lld us\n", ktime_us_delta(ktime_get(), start));
 	return 0;
 err_disable_engine_clk:
 	clk_disable_unprepare(dsi->engine_clk);
@@ -776,6 +778,7 @@ err_refcount:
 
 static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
 {
+	ktime_t start = ktime_get();
 	int ret;
 
 	if (WARN_ON(dsi->refcount == 0))
@@ -806,7 +809,8 @@ static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
 	clk_disable_unprepare(dsi->digital_clk);
 
 	ret = phy_power_off(dsi->phy);
-	dev_info(dsi->host.dev, "DSI power off: D-PHY power off %d\n", ret);
+	dev_info(dsi->host.dev, "DSI power off: D-PHY power off %d, %lld us\n", ret,
+		 ktime_us_delta(ktime_get(), start));
 
 	dsi->lanes_ready = false;
 }
@@ -874,6 +878,7 @@ static void mtk_dsi_bridge_atomic_pre_enable(struct drm_bridge *bridge,
 {
 	struct mtk_dsi *dsi = bridge_to_dsi(bridge);
 	struct drm_device *drm = bridge->dev;
+	ktime_t start = ktime_get();
 	int ret;
 
 	ret = mtk_dsi_poweron(dsi);
@@ -882,6 +887,8 @@ static void mtk_dsi_bridge_atomic_pre_enable(struct drm_bridge *bridge,
 
 	mtk_dsi_lane_ready(dsi);
 	mtk_dsi_clk_hs_mode(dsi, 1);
+	dev_dbg(dsi->host.dev, "DSI pre-enable (lanes ready, HS clock): %lld us\n",
+		ktime_us_delta(ktime_get(), start));
 }
 
 static void mtk_dsi_bridge_atomic_post_disable(struct drm_bridge *bridge,
@@ -1204,7 +1211,7 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 	if (recv_cnt)
 		memcpy(msg->rx_buf, src_addr, recv_cnt);
 
-	drm_info(drm, "dsi get %zd byte data from the panel address(0x%x)\n",
+	drm_dbg_driver(drm, "dsi get %zd byte data from the panel address(0x%x)\n",
 		 recv_cnt, *((u8 *)(msg->tx_buf)));
 
 restore_dsi_mode:

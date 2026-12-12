@@ -6,6 +6,7 @@
 #include <linux/clk.h>
 #include <linux/dma-mapping.h>
 #include <linux/mailbox_controller.h>
+#include <linux/ktime.h>
 #include <linux/of.h>
 #include <linux/pm_runtime.h>
 #include <linux/soc/mediatek/mtk-cmdq.h>
@@ -41,6 +42,16 @@
 struct mtk_crtc {
 	struct drm_crtc			base;
 	bool				enabled;
+
+	/*
+	 * r7o wake timing: CRTC enable start and end (incl. the DSI power-on
+	 * in the DSI component's start), the first plane flush after it, and
+	 * one log line at the first frame event.
+	 */
+	bool				wake_trace;
+	ktime_t				wake_start;
+	ktime_t				wake_crtc_on;
+	ktime_t				wake_flush;
 
 	bool				pending_needs_vblank;
 	struct drm_pending_vblank_event	*event;
@@ -120,6 +131,17 @@ static void mtk_drm_finish_page_flip(struct mtk_crtc *mtk_crtc)
 
 	spin_lock_irqsave(&mtk_crtc->config_lock, flags);
 	if (!mtk_crtc->config_updating && mtk_crtc->pending_needs_vblank) {
+		if (mtk_crtc->wake_trace && mtk_crtc->wake_flush) {
+			ktime_t now = ktime_get();
+
+			mtk_crtc->wake_trace = false;
+			dev_info(mtk_crtc->base.dev->dev,
+				 "wake: first frame event %lld ms after CRTC enable: CRTC+DSI on %lld us, encoder/panel (prepare, enable) %lld ms, first vblank %lld ms after the flush\n",
+				 ktime_ms_delta(now, mtk_crtc->wake_start),
+				 ktime_us_delta(mtk_crtc->wake_crtc_on, mtk_crtc->wake_start),
+				 ktime_ms_delta(mtk_crtc->wake_flush, mtk_crtc->wake_crtc_on),
+				 ktime_ms_delta(now, mtk_crtc->wake_flush));
+		}
 		mtk_crtc_finish_page_flip(mtk_crtc);
 		mtk_crtc->pending_needs_vblank = false;
 	}
@@ -784,6 +806,8 @@ static void mtk_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	drm_dbg_driver(dev, "%s %d\n", __func__, crtc->base.id);
 
+	mtk_crtc->wake_start = ktime_get();
+	mtk_crtc->wake_flush = 0;
 	ret = mtk_ddp_comp_power_on(comp);
 	if (ret < 0) {
 		DRM_DEV_ERROR(comp->dev, "Failed to enable power domain: %d\n", ret);
@@ -799,6 +823,8 @@ static void mtk_crtc_atomic_enable(struct drm_crtc *crtc,
 	}
 
 	drm_crtc_vblank_on(crtc);
+	mtk_crtc->wake_crtc_on = ktime_get();
+	mtk_crtc->wake_trace = true;
 	mtk_crtc->enabled = true;
 }
 
@@ -874,6 +900,8 @@ static void mtk_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	int i;
 
+	if (mtk_crtc->wake_trace && !mtk_crtc->wake_flush)
+		mtk_crtc->wake_flush = ktime_get();
 	if (crtc->state->color_mgmt_changed)
 		for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
 			mtk_ddp_gamma_set(mtk_crtc->ddp_comp[i], crtc->state);
