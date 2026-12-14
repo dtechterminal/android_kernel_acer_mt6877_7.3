@@ -255,15 +255,32 @@ static unsigned int mt6877_cpufreq_get(unsigned int cpu)
 	return index < MT6877_OPPS ? domain->table[index].frequency : 0;
 }
 
-static int mt6877_cpufreq_target(struct cpufreq_policy *policy, unsigned int index)
+/*
+ * As stock cpuhvfs_set_dvfs(): post the index and return. MCUPM applies it on
+ * its DVFS timer within the PPM limits and reports what it set at 0x354,
+ * which .get reads. A request is a single SRAM write, so it is also the fast
+ * switch path.
+ */
+static void mt6877_request(struct cpufreq_policy *policy, unsigned int index)
 {
 	struct mt6877_domain *domain = policy->driver_data;
-	void __iomem *sram = domain->dvfs->sram;
-	u32 active;
 
-	writel(index, sram + DVFSP_REQUEST + domain->id * 4);
-	return readl_poll_timeout(sram + DVFSP_CURRENT + domain->id * 4, active,
-				  active == index, 50, 25000);
+	writel_relaxed(index, domain->dvfs->sram + DVFSP_REQUEST + domain->id * 4);
+}
+
+static int mt6877_cpufreq_target(struct cpufreq_policy *policy, unsigned int index)
+{
+	mt6877_request(policy, index);
+	return 0;
+}
+
+static unsigned int mt6877_cpufreq_fast_switch(struct cpufreq_policy *policy,
+					       unsigned int target_freq)
+{
+	unsigned int index = cpufreq_table_find_index_dl(policy, target_freq, false);
+
+	mt6877_request(policy, index);
+	return policy->freq_table[index].frequency;
 }
 
 static int mt6877_cpufreq_online(struct cpufreq_policy *policy)
@@ -304,6 +321,7 @@ static int mt6877_cpufreq_init_policy(struct cpufreq_policy *policy)
 	policy->freq_table = dvfs->domains[id].table;
 	/* Conservative bound used by the stock big-cluster settle setup. */
 	policy->cpuinfo.transition_latency = 1250000;
+	policy->fast_switch_possible = true;
 	return mt6877_cpufreq_online(policy);
 }
 
@@ -344,6 +362,7 @@ static struct cpufreq_driver mt6877_cpufreq = {
 	.verify = cpufreq_generic_frequency_table_verify,
 	.init = mt6877_cpufreq_init_policy,
 	.target_index = mt6877_cpufreq_target,
+	.fast_switch = mt6877_cpufreq_fast_switch,
 	.get = mt6877_cpufreq_get,
 	.online = mt6877_cpufreq_online,
 	.offline = mt6877_cpufreq_offline,
