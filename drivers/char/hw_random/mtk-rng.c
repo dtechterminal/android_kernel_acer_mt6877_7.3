@@ -35,8 +35,17 @@
 
 /* Driver feature flags */
 #define MTK_RNG_SMC			BIT(0)
+/*
+ * MT67xx phones (stock DTB node "mediatek,mt67xx-rng", no registers or
+ * clocks): TF-A owns the TRNG and returns 16 random bytes in a0..a3 for SIP
+ * call 0x26A with a magic word in a1, as the vendor 4.19 kernel's
+ * mt67xx-rng driver does. There is no status word.
+ */
+#define MTK_RNG_SMC_MT67XX		BIT(1)
 
 #define MTK_SIP_KERNEL_GET_RND		MTK_SIP_SMC_CMD(0x550)
+#define MTK_SIP_KERNEL_GET_RND_MT67XX	MTK_SIP_SMC_CMD(0x26A)
+#define MT67XX_RNG_MAGIC		0x74726e67
 
 #define to_mtk_rng(p)	container_of(p, struct mtk_rng, rng)
 
@@ -133,6 +142,52 @@ static int mtk_rng_read_smc(struct hwrng *rng, void *buf, size_t max,
 	return retval || !wait ? retval : -EIO;
 }
 
+static void mtk_rng_smc_mt67xx(u32 val[4])
+{
+	struct arm_smccc_res res;
+
+	arm_smccc_smc(MTK_SIP_KERNEL_GET_RND_MT67XX, MT67XX_RNG_MAGIC, 0, 0, 0,
+		      0, 0, 0, &res);
+	val[0] = res.a0;
+	val[1] = res.a1;
+	val[2] = res.a2;
+	val[3] = res.a3;
+}
+
+static int mtk_rng_read_smc_mt67xx(struct hwrng *rng, void *buf, size_t max,
+				   bool wait)
+{
+	u32 val[4];
+	int retval = 0;
+
+	while (max >= sizeof(val)) {
+		mtk_rng_smc_mt67xx(val);
+		memcpy(buf, val, sizeof(val));
+		retval += sizeof(val);
+		buf += sizeof(val);
+		max -= sizeof(val);
+	}
+
+	return retval || !wait ? retval : -EIO;
+}
+
+/*
+ * The MT67xx call has no status word, so check once that TF-A implements it
+ * before the core credits its output as entropy: an unknown SIP call returns
+ * SMCCC_RET_NOT_SUPPORTED in a0 and leaves the arguments in a1..a3, and a
+ * stuck source returns the same words twice.
+ */
+static bool mtk_rng_mt67xx_works(void)
+{
+	u32 a[4], b[4];
+
+	mtk_rng_smc_mt67xx(a);
+	if (a[0] == (u32)SMCCC_RET_NOT_SUPPORTED && a[1] == MT67XX_RNG_MAGIC)
+		return false;
+	mtk_rng_smc_mt67xx(b);
+	return memcmp(a, b, sizeof(a)) != 0;
+}
+
 static bool mtk_rng_hw_accessible(struct mtk_rng *priv)
 {
 	u32 val;
@@ -175,6 +230,21 @@ static int mtk_rng_probe(struct platform_device *pdev)
 	priv->rng.name = pdev->name;
 	priv->rng.quality = 900;
 	priv->flags = (unsigned long)device_get_match_data(&pdev->dev);
+
+	if (priv->flags & MTK_RNG_SMC_MT67XX) {
+		if (!IS_ENABLED(CONFIG_HAVE_ARM_SMCCC))
+			return -ENODEV;
+		if (!mtk_rng_mt67xx_works()) {
+			dev_err(&pdev->dev, "TF-A TRNG call 0x26A not answering\n");
+			return -ENODEV;
+		}
+		priv->rng.read = mtk_rng_read_smc_mt67xx;
+		ret = devm_hwrng_register(&pdev->dev, &priv->rng);
+		if (ret)
+			return ret;
+		dev_info(&pdev->dev, "registered MT67xx TF-A RNG\n");
+		return 0;
+	}
 
 	if (!(priv->flags & MTK_RNG_SMC)) {
 		priv->clk = devm_clk_get(&pdev->dev, "rng");
@@ -262,6 +332,7 @@ static const struct dev_pm_ops mtk_rng_pm_ops = {
 #endif	/* CONFIG_PM */
 
 static const struct of_device_id mtk_rng_match[] = {
+	{ .compatible = "mediatek,mt67xx-rng", .data = (void *)MTK_RNG_SMC_MT67XX },
 	{ .compatible = "mediatek,mt7623-rng" },
 	{ .compatible = "mediatek,mt7981-rng", .data = (void *)MTK_RNG_SMC },
 	{ .compatible = "mediatek,mt7986-rng" },
