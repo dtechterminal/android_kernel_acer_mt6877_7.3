@@ -17,6 +17,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/property.h>
+#include <linux/suspend.h>
 #include <video/mipi_display.h>
 
 struct st7785m_panel {
@@ -45,6 +46,10 @@ struct st7785m_panel {
 	ktime_t slpin_at;
 	/* One timing line per wake, printed by enable(). */
 	const char *wake_path;
+	/* r8e: "system resume" (mtk_drm .complete) or "modeset" (userspace). */
+	const char *wake_caller;
+	/* r8e: RDDPM read after the fast wake's display-on, 0 if not read. */
+	u8 dispon_pm;
 	int fast_err;
 	s64 prepare_us, check_us, gap_us, slpout_us;
 #if IS_ENABLED(CONFIG_DRM_PANEL_AI_ST7785M_M3_LAB)
@@ -427,6 +432,28 @@ static int st7785m_fast_wake(struct st7785m_panel *ctx)
 		if (ret < 0)
 			return ret;
 	}
+	/*
+	 * r8e wake-white: check that display-on took. RDDPM must show booster
+	 * on, sleep out, normal mode and display on (9c); a lit panel that is
+	 * still asleep or off is white on this normally-white TN. A mismatch
+	 * fails the fast wake, so do_prepare() resets and runs the full init.
+	 * About 1 ms; the maximum return size is still 1 from the readback.
+	 */
+	if (check) {
+		u8 pm;
+
+		ret = mipi_dsi_dcs_read(ctx->dsi, MIPI_DCS_GET_POWER_MODE, &pm, 1);
+		if (ret < 0)
+			return ret;
+		if (ret != 1)
+			return -EPROTO;
+		ctx->dispon_pm = pm;
+		if ((pm & 0x9c) != 0x9c) {
+			dev_warn(dev, "fast wake: display not on after display-on: RDDPM %02x\n",
+				 pm);
+			return -EIO;
+		}
+	}
 	return 0;
 }
 
@@ -437,6 +464,8 @@ static int st7785m_do_prepare(struct drm_panel *panel)
 	int ret;
 
 	ctx->fast_err = 0;
+	ctx->dispon_pm = 0;
+	ctx->wake_caller = pm_suspend_target_state != PM_SUSPEND_ON ? "system resume" : "modeset";
 	ctx->check_us = 0;
 	ctx->gap_us = 0;
 	ctx->slpout_us = 0;
@@ -647,10 +676,10 @@ static int st7785m_enable(struct drm_panel *panel)
 			 ret);
 	/* r7o: the one panel timing line per wake. */
 	dev_info(panel->dev,
-		 "st7785m: wake (%s): prepare %lld ms [readback %lld us, sleep-in gap %lld ms, sleep-out wait %lld ms%s], enable %lld ms (RAMCTRL b0 %02x: %zd)\n",
-		 ctx->wake_path, ctx->prepare_us / USEC_PER_MSEC, ctx->check_us,
+		 "st7785m: wake (%s, %s): prepare %lld ms [readback %lld us, sleep-in gap %lld ms, sleep-out wait %lld ms%s, RDDPM after display-on %02x], enable %lld ms (RAMCTRL b0 %02x: %zd)\n",
+		 ctx->wake_path, ctx->wake_caller ?: "first", ctx->prepare_us / USEC_PER_MSEC, ctx->check_us,
 		 ctx->gap_us / USEC_PER_MSEC, ctx->slpout_us / USEC_PER_MSEC,
-		 ctx->fast_err ? ", fast wake failed" : "",
+		 ctx->fast_err ? ", fast wake failed" : "", ctx->dispon_pm,
 		 st7785m_us_since(start) / USEC_PER_MSEC, ST7785M_RAMCTRL_RGB,
 		 ret < 0 ? ret : 0);
 	return 0;
