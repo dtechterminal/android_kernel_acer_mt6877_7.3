@@ -3,12 +3,14 @@
 #include <linux/cpu.h>
 #include <linux/cpufreq.h>
 #include <linux/energy_model.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_irq.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
@@ -36,7 +38,12 @@
 #define DVFSP_CLUSTER_ON	0x43434f4e
 #define DVFSP_CLUSTER_OFF	0x43434f46
 
-/* MCUPM channel 1 uses 20 32-bit send slots followed by receive data. */
+/*
+ * MCUPM channel 1 uses 20 32-bit send slots followed by receive data. MCUPM
+ * also posts DVFS log notices on it; the AP must clear each one or MCUPM's
+ * DVFS task spends three retry ticks on the next one and a later command
+ * reply finds the channel busy (stock drains them in ipi_cpu_dvfs_rtask).
+ */
 #define MCUPM_DVFS_CHANNEL	BIT(1)
 #define MCUPM_IPI_TIMEOUT_US	2000000
 #define MCUPM_INIT_PTBL		0
@@ -75,6 +82,7 @@ struct mt6877_cpufreq {
 	void __iomem *recv_status;
 	const struct mt6877_bin *bin;
 	struct mt6877_domain domains[MT6877_CPU_DOMAINS];
+	int notice_irq;
 };
 
 static void __iomem *mt6877_map_mbox_reg(struct device *dev, struct device_node *node,
@@ -199,6 +207,38 @@ static void mt6877_write_tables(struct mt6877_cpufreq *dvfs)
 	/* Limit index 0 (top) << 16 | base index 15 (bottom): the full range. */
 	for (cluster = 0; cluster < MT6877_CPU_DOMAINS; cluster++)
 		writel(MT6877_OPPS - 1, dvfs->sram + DVFSP_LIMIT + cluster * 4);
+}
+
+static irqreturn_t mt6877_mcupm_notice(int irq, void *data)
+{
+	struct mt6877_cpufreq *dvfs = data;
+
+	if (!(readl(dvfs->recv_status) & MCUPM_DVFS_CHANNEL))
+		return IRQ_NONE;
+	/* The notice carries DVFS log offsets for MET; nothing here reads them. */
+	writel(MCUPM_DVFS_CHANNEL, dvfs->clear);
+	return IRQ_HANDLED;
+}
+
+/* Taken disabled: the init replies arrive on the same bit and are polled. */
+static int mt6877_get_notice_irq(struct mt6877_cpufreq *dvfs)
+{
+	struct device_node *node;
+	int irq;
+
+	node = of_find_compatible_node(NULL, NULL, "mediatek,mcupm");
+	if (!node)
+		return -ENODEV;
+	irq = of_irq_get_byname(node, "mbox1");
+	of_node_put(node);
+	if (irq < 0)
+		return irq;
+	if (!irq)
+		return -ENXIO;
+
+	dvfs->notice_irq = irq;
+	return devm_request_irq(dvfs->dev, irq, mt6877_mcupm_notice, IRQF_NO_AUTOEN,
+				"mt6877-mcupm-dvfs", dvfs);
 }
 
 static unsigned int mt6877_cpufreq_get(unsigned int cpu)
@@ -356,6 +396,9 @@ static int mt6877_cpufreq_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "Cannot map the MCUPM DVFS IPI\n");
 	if (readl(dvfs->send_status) & MCUPM_DVFS_CHANNEL)
 		return dev_err_probe(dev, -EBUSY, "MCUPM DVFS IPI already pending\n");
+	ret = mt6877_get_notice_irq(dvfs);
+	if (ret)
+		return dev_err_probe(dev, ret, "Cannot take the MCUPM DVFS notice IRQ\n");
 
 	/* What MCUPM would have read without the clearing, for the log. */
 	stress = readl(dvfs->sram + DVFSP_STRESS);
@@ -367,6 +410,7 @@ static int mt6877_cpufreq_probe(struct platform_device *pdev)
 		ret = mt6877_send_init(dvfs, MCUPM_INIT, bin);
 	if (ret)
 		return dev_err_probe(dev, ret, "MCUPM did not acknowledge DVFS initialization\n");
+	enable_irq(dvfs->notice_irq);
 
 	/* Requests at 0x37c, not the scheduler-assist slots at 0x3a4. */
 	writel(1, dvfs->sram + DVFSP_SCHED_DISABLE);
