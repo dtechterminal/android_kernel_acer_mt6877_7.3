@@ -1062,6 +1062,28 @@ static void i2c_dump_register(struct mtk_i2c *i2c)
 		readl(i2c->pdmabase + OFFSET_RX_4G_MODE));
 }
 
+/*
+ * How long one transfer may take before it is treated as lost: eight times
+ * its bit time at the bus speed (9 clocks per byte plus an address byte per
+ * message), at least 100 ms, never more than the adapter timeout (2 s).
+ * A short register read that hangs (the MT6877 mt6360 charger's `status'
+ * read, -110 on some boots) then costs 100 ms instead of 2 s on whoever reads
+ * it, which at boot is first-stage init's uevent regeneration.
+ */
+static unsigned long mtk_i2c_xfer_timeout(struct mtk_i2c *i2c,
+					  struct i2c_msg *msgs)
+{
+	/* One message per transaction, two for a combined write-then-read. */
+	int i, n = i2c->op == I2C_MASTER_WRRD ? 2 : 1;
+	u64 bits = 0, us;
+
+	for (i = 0; i < n; i++)
+		bits += 9ULL * (msgs[i].len + 1);
+	us = div_u64(bits * 8 * USEC_PER_SEC, max(i2c->speed_hz, 1U));
+	us = clamp_t(u64, us, 100000, jiffies_to_usecs(i2c->adap.timeout));
+	return max_t(unsigned long, usecs_to_jiffies((unsigned int)us), 1);
+}
+
 static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 			       int num, int left_num)
 {
@@ -1290,7 +1312,7 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 	mtk_i2c_writew(i2c, start_reg, OFFSET_START);
 
 	ret = wait_for_completion_timeout(&i2c->msg_complete,
-					  i2c->adap.timeout);
+					  mtk_i2c_xfer_timeout(i2c, msgs));
 
 	/* Clear interrupt mask */
 	mtk_i2c_writew(i2c, ~(restart_flag | I2C_HS_NACKERR | I2C_ACKERR |
@@ -1326,7 +1348,8 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 	}
 
 	if (ret == 0) {
-		dev_dbg(i2c->dev, "addr: %x, transfer timeout\n", msgs->addr);
+		dev_warn_ratelimited(i2c->dev, "addr: %x, transfer timeout\n",
+				     msgs->addr);
 		i2c_dump_register(i2c);
 		mtk_i2c_init_hw(i2c);
 		return -ETIMEDOUT;
