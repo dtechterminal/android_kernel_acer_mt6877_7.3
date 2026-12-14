@@ -86,7 +86,11 @@ static int bct3220_update_status(struct backlight_device *backlight)
 
 	if (level < BCT3220_FIRST_LEVEL)
 		level = 0;
-	if (level == chip->applied_level)
+	/*
+	 * r8e: a 0 always drives the line low (about 250 us), so a line that
+	 * went high behind the driver's back cannot stay lit through the cache.
+	 */
+	if (level && level == chip->applied_level)
 		return 0;
 
 	ret = bct3220_program(chip, level);
@@ -176,6 +180,35 @@ static int bct3220_probe(struct platform_device *pdev)
 	return 0;
 }
 
+/*
+ * r8e wake-white: the enable pad's real level (the MediaTek GPIO reads the
+ * pad's input buffer for an output too) around system sleep. This device
+ * suspends after and resumes before its backlight class device.
+ */
+static int bct3220_pm_suspend(struct device *dev)
+{
+	struct bct3220 *chip = bl_get_data(dev_get_drvdata(dev));
+
+	dev_info(dev, "suspend: enable pad %d, level %d\n",
+		 gpiod_get_value(chip->enable), chip->applied_level);
+	return 0;
+}
+
+static int bct3220_pm_resume(struct device *dev)
+{
+	struct bct3220 *chip = bl_get_data(dev_get_drvdata(dev));
+	int pad = gpiod_get_value(chip->enable);
+
+	dev_info(dev, "resume: enable pad %d, level %d\n", pad, chip->applied_level);
+	if (chip->applied_level == 0 && pad != 0) {
+		dev_warn(dev, "resume: enable pad high while dark; driving it low\n");
+		bct3220_program(chip, 0);
+	}
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(bct3220_pm_ops, bct3220_pm_suspend, bct3220_pm_resume);
+
 static void bct3220_shutdown(struct platform_device *pdev)
 {
 	backlight_disable(platform_get_drvdata(pdev));
@@ -193,6 +226,7 @@ static struct platform_driver bct3220_driver = {
 	.driver = {
 		.name = "acer-m3-bct3220",
 		.of_match_table = bct3220_of_match,
+		.pm = pm_sleep_ptr(&bct3220_pm_ops),
 	},
 };
 module_platform_driver(bct3220_driver);
