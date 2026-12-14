@@ -19,9 +19,10 @@
 #include <linux/bits.h>
 #include <linux/kernel.h>
 
-#ifdef CONFIG_M3_DIAG_RING
-extern bool m3_trace;
-#define m3_trace_on()	(READ_ONCE(m3_trace) && system_state == SYSTEM_RUNNING)
+/*
+ * The bits are defined in every build: the call sites name them inside if (m3_trace_on())
+ * blocks that compile away without CONFIG_M3_DIAG_RING.
+ */
 #define M3_SYNC_PROBE		BIT(0)
 #define M3_SYNC_UEVENT		BIT(1)
 #define M3_SYNC_FIRMWARE	BIT(2)
@@ -32,6 +33,10 @@ extern bool m3_trace;
 #define M3_SYNC_SYSCTL		BIT(7)	/* sysctl> before a /proc/sys write */
 #define M3_SYNC_IRQ		BIT(8)	/* irq> before a /proc/irq/N affinity write */
 #define M3_SYNC_KMSG		BIT(9)	/* after each line userspace writes to /dev/kmsg */
+
+#ifdef CONFIG_M3_DIAG_RING
+extern bool m3_trace;
+#define m3_trace_on()	(READ_ONCE(m3_trace) && system_state == SYSTEM_RUNNING)
 void m3_trace_sync(unsigned int what);
 #else
 #define m3_trace_on()	false
