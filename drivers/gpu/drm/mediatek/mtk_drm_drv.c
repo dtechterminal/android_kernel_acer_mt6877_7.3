@@ -1330,11 +1330,23 @@ static int mtk_drm_sys_prepare(struct device *dev)
 {
 	struct mtk_drm_private *private = dev_get_drvdata(dev);
 	struct drm_device *drm = private->drm;
+	struct drm_crtc *crtc;
 
-	if (private->drm_master)
-		return drm_mode_config_helper_suspend(drm);
-	else
+	if (!private->drm_master)
 		return 0;
+	/*
+	 * r8e wake-white: userspace (the DTT shell) normally turns the CRTC off
+	 * before Android lets the system sleep. If it is still on, this suspend
+	 * blanks the panel and the resume below wakes it and turns the backlight
+	 * on (drm_panel_enable) before userspace thaws: say so in dmesg.
+	 */
+	drm_modeset_lock_all(drm);
+	drm_for_each_crtc(crtc, drm)
+		if (crtc->state && crtc->state->active)
+			dev_info(dev, "suspend with %s on: blanked here, lit again on resume\n",
+				 crtc->name);
+	drm_modeset_unlock_all(drm);
+	return drm_mode_config_helper_suspend(drm);
 }
 
 static void mtk_drm_sys_complete(struct device *dev)
