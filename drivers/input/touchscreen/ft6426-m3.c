@@ -1793,6 +1793,13 @@ static struct i2c_driver ft6426_driver = {
 		.name = "fts_ts",
 		.of_match_table = ft6426_of_match,
 		.pm = &ft6426_pm_ops,
+		/*
+		 * r8e boot time: power-on is a reset, msleep(200) and the
+		 * chip-ID read (205 ms in deferred_probe_initcall on PID 1,
+		 * 1.65 s when the chip is slow). Stock probes it off the init
+		 * thread too; here it overlaps the other deferred probes.
+		 */
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = fts_ts_probe,
 };
