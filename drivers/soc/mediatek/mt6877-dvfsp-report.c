@@ -10,15 +10,21 @@
  * the clock each cluster really runs at is also measured: a chain of
  * dependent adds retires one add per cycle on both the Cortex-A55 and the
  * Cortex-A78, timed against the architected timer with interrupts off.
+ *
+ * Reading /sys/module/mt6877_dvfsp_report/parameters/measured_mhz measures
+ * again ("<little MHz> <big MHz>"), so CPU DVFS can be checked against the
+ * clock the cores really run at.
  */
 #include <linux/cpumask.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/math64.h>
+#include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/printk.h>
 #include <linux/smp.h>
+#include <linux/sysfs.h>
 #include <clocksource/arm_arch_timer.h>
 
 #define DVFSP_SIZE		0x1400
@@ -38,7 +44,7 @@ struct spin_result {
 	u64 ticks;	/* fewest architected-timer ticks over SPIN_RUNS */
 };
 
-static noinline u64 __init dvfsp_spin(u64 iters)
+static noinline u64 dvfsp_spin(u64 iters)
 {
 	u64 acc = 0;
 
@@ -58,7 +64,7 @@ static noinline u64 __init dvfsp_spin(u64 iters)
 }
 
 /* Runs on the measured CPU with interrupts off (IPI context). */
-static void __init dvfsp_measure(void *arg)
+static void dvfsp_measure(void *arg)
 {
 	struct spin_result *r = arg;
 	unsigned int i;
@@ -78,7 +84,7 @@ static void __init dvfsp_measure(void *arg)
 }
 
 /* MHz of @cpu's cluster, or 0 if it could not be measured. */
-static u32 __init dvfsp_measured_mhz(unsigned int cpu)
+static u32 dvfsp_measured_mhz(unsigned int cpu)
 {
 	struct spin_result r = { .ticks = 0 };
 	u32 rate = arch_timer_get_rate();
@@ -122,6 +128,18 @@ static void __init dvfsp_report_sram(void)
 	pr_info("mt6877-dvfsp: boot OPP index little %u big %u cci %u, table guard %08x, MHz %u/%u/%u\n",
 		index[0], index[1], index[2], guard, mhz[0], mhz[1], mhz[2]);
 }
+
+static int dvfsp_get_measured(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%u %u\n", dvfsp_measured_mhz(0),
+			  dvfsp_measured_mhz(BIG_CPU));
+}
+
+static const struct kernel_param_ops dvfsp_measured_ops = {
+	.get = dvfsp_get_measured,
+};
+module_param_cb(measured_mhz, &dvfsp_measured_ops, NULL, 0444);
+MODULE_PARM_DESC(measured_mhz, "Measure now: little (cpu0) and big cluster clock in MHz");
 
 static int __init mt6877_dvfsp_report(void)
 {
