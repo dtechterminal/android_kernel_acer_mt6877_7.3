@@ -22,13 +22,15 @@
 #define DVFSP_GUARD		0x55aa55aa
 #define DVFSP_GUARD_INV		0xaa55aa55
 #define DVFSP_TABLE		0x10
+#define DVFSP_TABLE_END		0x250	/* stock clears 0x10..0x250, CCI clamp 0x24c too */
 #define DVFSP_TABLE_STRIDE	(36 * sizeof(u32))
-#define DVFSP_DATA_GUARD	0x2a0
+#define DVFSP_DATA_GUARD	0x2a0	/* the data area runs from here to the end */
 #define DVFSP_SCHED_DISABLE	0x2bc
-#define DVFSP_EEM_UPDATE	0x300
+#define DVFSP_STRESS		0x2c0	/* non-zero: MCUPM sweeps OPPs, ignores requests */
 #define DVFSP_LIMIT		0x320
 #define DVFSP_CURRENT		0x354
 #define DVFSP_REQUEST		0x37c
+#define DVFSP_INDEX_FLOOR	0x1208	/* per cluster; MCUPM raises requests to it */
 #define DVFSP_CCI_MAP		0xfa0
 #define DVFSP_CLUSTER_STATE	0x1224
 #define DVFSP_CLUSTER_ON	0x43434f4e
@@ -160,13 +162,24 @@ static int mt6877_send_init(struct mt6877_cpufreq *dvfs, u32 command, u32 bin)
 	return ret;
 }
 
+/*
+ * As stock init_cpuhvfs_debug_repo() and cpuhvfs_pvt_tbl_create() before
+ * IPI_DVFS_INIT_PTBL. LK does not touch this SRAM, so it holds power-on
+ * noise; every MCUPM control word must start at zero. Left as found, the
+ * stress enable at 0x2c0 alone makes MCUPM sweep OPPs 0, 15, 1, 14, ...
+ * on its timer and never settle on a request (the r7 "-110" timeouts), and
+ * the index floor at 0x1208, the slew rates at 0x33c and the CCI voltage
+ * clamp at 0x24c are random too.
+ */
 static void mt6877_write_tables(struct mt6877_cpufreq *dvfs)
 {
 	unsigned int cluster, i;
 
 	for (i = 0; i < 4; i++)
 		writel(i % 2 ? DVFSP_GUARD_INV : DVFSP_GUARD, dvfs->sram + i * 4);
+	memset_io(dvfs->sram + DVFSP_DATA_GUARD, 0, DVFSP_SIZE - DVFSP_DATA_GUARD);
 	writel(DVFSP_GUARD, dvfs->sram + DVFSP_DATA_GUARD);
+	memset_io(dvfs->sram + DVFSP_TABLE, 0, DVFSP_TABLE_END - DVFSP_TABLE);
 
 	for (cluster = 0; cluster < MT6877_HW_DOMAINS; cluster++) {
 		void __iomem *domain = dvfs->sram + DVFSP_TABLE + cluster * DVFSP_TABLE_STRIDE;
@@ -183,10 +196,9 @@ static void mt6877_write_tables(struct mt6877_cpufreq *dvfs)
 	       2 * MT6877_OPPS * 4);
 	memcpy_toio(dvfs->sram + DVFSP_CCI_MAP, dvfs->bin->cci, sizeof(dvfs->bin->cci));
 
-	for (cluster = 0; cluster < MT6877_CPU_DOMAINS; cluster++) {
+	/* Limit index 0 (top) << 16 | base index 15 (bottom): the full range. */
+	for (cluster = 0; cluster < MT6877_CPU_DOMAINS; cluster++)
 		writel(MT6877_OPPS - 1, dvfs->sram + DVFSP_LIMIT + cluster * 4);
-		writel(0, dvfs->sram + DVFSP_EEM_UPDATE + cluster * 4);
-	}
 }
 
 static unsigned int mt6877_cpufreq_get(unsigned int cpu)
@@ -304,7 +316,7 @@ static int mt6877_cpufreq_probe(struct platform_device *pdev)
 	struct mt6877_cpufreq *dvfs;
 	unsigned int cluster, i;
 	struct resource *resource;
-	u32 bin, word;
+	u32 bin, word, stress, floor[MT6877_CPU_DOMAINS];
 	int ret;
 
 	/* This cell is a word from LK's devinfo handoff for the actual SoC. */
@@ -345,6 +357,10 @@ static int mt6877_cpufreq_probe(struct platform_device *pdev)
 	if (readl(dvfs->send_status) & MCUPM_DVFS_CHANNEL)
 		return dev_err_probe(dev, -EBUSY, "MCUPM DVFS IPI already pending\n");
 
+	/* What MCUPM would have read without the clearing, for the log. */
+	stress = readl(dvfs->sram + DVFSP_STRESS);
+	for (cluster = 0; cluster < MT6877_CPU_DOMAINS; cluster++)
+		floor[cluster] = readl(dvfs->sram + DVFSP_INDEX_FLOOR + cluster * 4);
 	mt6877_write_tables(dvfs);
 	ret = mt6877_send_init(dvfs, MCUPM_INIT_PTBL, 0);
 	if (!ret)
@@ -352,6 +368,7 @@ static int mt6877_cpufreq_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "MCUPM did not acknowledge DVFS initialization\n");
 
+	/* Requests at 0x37c, not the scheduler-assist slots at 0x3a4. */
 	writel(1, dvfs->sram + DVFSP_SCHED_DISABLE);
 	for (cluster = 0; cluster < MT6877_CPU_DOMAINS; cluster++) {
 		struct mt6877_domain *domain = &dvfs->domains[cluster];
@@ -368,7 +385,8 @@ static int mt6877_cpufreq_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "Cannot register MCUPM CPUFreq\n");
 
-	dev_info(dev, "MCUPM CPU DVFS initialized, speed bin %u\n", bin);
+	dev_info(dev, "MCUPM CPU DVFS initialized, speed bin %u; cleared stress %08x, index floor %08x/%08x\n",
+		 bin, stress, floor[0], floor[1]);
 	return 0;
 }
 
