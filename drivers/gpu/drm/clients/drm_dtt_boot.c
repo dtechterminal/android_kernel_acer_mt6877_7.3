@@ -37,8 +37,10 @@
  * Events only mark a step reached (no lock, so driver binding stays cheap).
  * Once the display is up, the client steps to the next reached step at most
  * every DWELL_MS, so each caption is readable; steps not reached by then are
- * skipped. On a step the bar jumps to the step's percent and the caption
- * changes in the same frame; neither ever goes backwards.
+ * skipped. On a step the caption changes and the bar eases to the step's
+ * percent (about 2 px a frame at most, like the shell's own easing, so LK's
+ * 2 % runs into the kernel's steps without a jump); neither ever goes
+ * backwards.
  *
  * Frames are drawn by one kernel thread ("dtt_boot") at about 30 fps, each
  * right after a TE edge when the TE line is armed (drm_dtt_boot_te.c), so no
@@ -667,10 +669,9 @@ static void dtt_boot_show_step(unsigned int st)
 
 	step = st;
 	step_since = jiffies;
-	if (shown < base)
-		shown = base;
-	if (target < shown)
-		target = shown;
+	/* The bar eases there in dtt_boot_tick(); it does not jump. */
+	if (target < base)
+		target = base;
 	if (steps[st].caption)
 		cap = dtt_caps_find(steps[st].caption);
 	if (st == ST_SECOND_STAGE) {
