@@ -8,6 +8,7 @@
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
+#include <linux/backlight.h>
 #include <linux/delay.h>
 #include <linux/dtt_boot_progress.h>
 #include <linux/gpio/consumer.h>
@@ -50,6 +51,10 @@ struct st7785m_panel {
 	bool unchecked;
 	/* r8j lab: this fast wake re-sent the init table (wake_table). */
 	bool table_on_wake;
+	/* r8j lab: this fast wake reset the panel first (wake_reset). */
+	bool reset_on_wake;
+	/* r8j wake-white lab: this fast wake left display-on to enable() (wake_dispon). */
+	bool dispon_deferred;
 	/*
 	 * The first readback after a cold init or the LK handover: later
 	 * blanks must match it too, so a state lost while the panel was on
@@ -101,10 +106,19 @@ module_param(fast_wake, bool, 0644);
 MODULE_PARM_DESC(fast_wake,
 		 "Blank with sleep-in only and wake with sleep-out + display-on (default: on); off: stock reset and full init on every wake");
 
-static unsigned int wake_check = 2;
+/*
+ * r8j: off by default. The fast wake re-sends the init table (wake_table),
+ * which restores a panel that lost its registers as well as the cold init's
+ * table does, so the readbacks no longer decide anything. They cost time
+ * (the blank's sleep-in 135 ms with them, 39-80 ms without) and, after a
+ * kernel cold init, the panel answers them with garbage (80 80 80 40, rx
+ * type 0x10) or not at all: on r8j the owner's lab saw a 2 s DSI read
+ * timeout and a 2.67 s wake from one such read. Kept as a lab knob.
+ */
+static unsigned int wake_check;
 module_param(wake_check, uint, 0644);
 MODULE_PARM_DESC(wake_check,
-		 "Readback before a fast wake, against the values read after sleep-in: 0 none, 1 power mode (0Ah), 2 power mode, MADCTL, COLMOD and signal mode (default)");
+		 "Readback before a fast wake, against the values read after sleep-in: 0 none (default), 1 power mode (0Ah), 2 power mode, MADCTL, COLMOD and signal mode");
 
 static unsigned int slpout_ms = 120;
 module_param(slpout_ms, uint, 0644);
@@ -136,9 +150,51 @@ MODULE_PARM_DESC(enable_settle_ms, "Wait after enable()'s RAMCTRL DM=01, ms (def
  * cold_timing=1 runs the cold init with the datasheet's reset timing (10 ms
  * low, 120 ms before sleep-out) instead of Acer's 470 ms of reset delays.
  */
-static bool wake_table;
+/*
+ * r8j: on by default. Owner, lab step 2.3 on r8j: the white flash on every
+ * fast wake (sleep-out + display-on only) becomes "very rarely, only for
+ * milliseconds" with the table re-sent; it costs about 2 ms of prepare.
+ */
+static bool wake_table = true;
 module_param(wake_table, bool, 0644);
-MODULE_PARM_DESC(wake_table, "Fast wake: re-send the init table after sleep-out (default: off)");
+MODULE_PARM_DESC(wake_table, "Fast wake: re-send the init table after sleep-out (default: on); off: display-on and RAMWR only, as r8i");
+
+/*
+ * r8j lab, the blank side of the wake white. Same boot, same panel state, same
+ * wake (the table re-sent): the owner saw the flash "very rarely" when every
+ * blank also did a sleep-state readback that failed (-71), and on 7-8 of 10
+ * wakes without it (wake_check=0). The failing read kept the link up about
+ * 30 ms longer after sleep-in (blank 67-81 ms against 39-56 ms) before the
+ * D-PHY went off. sleep_hold_ms keeps the link up that long without a read;
+ * sleep_dm00 puts the panel on its own clock (RAMCTRL DM=00) before
+ * display-off, as video has already stopped and a DM=01 panel has no timing
+ * for its display-off and sleep-in sequence.
+ */
+static unsigned int sleep_hold_ms;
+module_param(sleep_hold_ms, uint, 0644);
+MODULE_PARM_DESC(sleep_hold_ms, "Fast blank: keep the link up until N ms after sleep-in (default 0; max 200)");
+
+static bool sleep_dm00;
+module_param(sleep_dm00, bool, 0644);
+MODULE_PARM_DESC(sleep_dm00, "Fast blank: RAMCTRL DM=00 (the panel's own clock) before display-off (default: off)");
+
+/*
+ * r8j lab: a hardware reset inside the fast wake. The owner's wake video
+ * (W1b, 2026-12-15 20:30) shows the white for one camera frame on every
+ * wake 22 min after the last cold init and on none of the wakes 1-4 s after
+ * one; the counts so far (2.3 rare right after a cold init, W1 7-8 of 10
+ * six minutes later) fit the same pattern, and the cold path never flashed.
+ * The panel is in sleep-in when the fast wake starts, so after reset it
+ * takes commands 5 ms later (datasheet), not the cold path's 470 ms. The
+ * reset brings back the power-on registers, so the table is always sent.
+ */
+static bool wake_reset;
+module_param(wake_reset, bool, 0644);
+MODULE_PARM_DESC(wake_reset, "Fast wake: reset the panel before sleep-out, then the full table (default: off)");
+
+static unsigned int wake_reset_ms = 5;
+module_param(wake_reset_ms, uint, 0644);
+MODULE_PARM_DESC(wake_reset_ms, "Fast wake with wake_reset: reset release to the first command, ms (default 5, datasheet minimum from sleep-in; max 200)");
 
 static unsigned int cold_timing;
 module_param(cold_timing, uint, 0644);
@@ -154,9 +210,73 @@ module_param(handover_rgb, bool, 0644);
 MODULE_PARM_DESC(handover_rgb,
 		 "Switch the panel adopted from LK to DM=01 (host-timed scan) at the shell's handover (default: on); off: at its first blank, as r8i");
 
+/*
+ * r8j lab: how the DM=00 -> DM=01 switch of the adopted panel (handover or
+ * rgb_timing) is made invisible. On r8j's first boot the owner saw a jump at
+ * the handover. r8f-bootbar measured the same switch at the LK -> kernel
+ * handover: a partly black frame (mtk_dsi stops video for the command, and
+ * the panel, already on DM=01, has no timing until video restarts) and the
+ * picture moving about 4 panel columns (DM=01 places the columns from the RGB
+ * timing, DM=00 scans GRAM from column 0).
+ * r8j default 1 (front porch): lab-r8j-3 sent it there 3 of 3 times on the
+ * adopted panel (6.7-7.7 ms, video kept running); a refused send falls back
+ * to 0. The column shift is not addressed (rgbctrl, J5, untested).
+ */
+static unsigned int rgb_switch = 1;
+module_param(rgb_switch, uint, 0644);
+MODULE_PARM_DESC(rgb_switch,
+		 "DM=01 switch: 0 command mode, video stops for it; 1 in the video's vertical front porch, video keeps running (default)");
+
+static unsigned int rgb_dark_ms;
+module_param(rgb_dark_ms, uint, 0644);
+MODULE_PARM_DESC(rgb_dark_ms, "DM=01 switch: backlight off from just before it until N ms after it (default 0: off; max 500)");
+
+static unsigned int rgb_dim_ms;
+module_param(rgb_dim_ms, uint, 0644);
+MODULE_PARM_DESC(rgb_dim_ms, "DM=01 switch: backlight dimmed to 0 over N ms before it and back over N ms after it (default 0: off; max 1000)");
+
+static char rgbctrl[16];
+module_param_string(rgbctrl, rgbctrl, sizeof(rgbctrl), 0644);
+MODULE_PARM_DESC(rgbctrl,
+		 "DM=01 switch: RGBCTRL (B1) bytes \"p1 p2 p3\" in hex sent before it (default empty: not sent; the panel keeps its reset value)");
+
+/*
+ * r8j wake-white lab (owner video 22:07: 13 of 14 fast wakes white for one
+ * camera frame, with wake_reset). The fast wake sends display-on in prepare,
+ * in command mode, before the video stream starts; the panel then shows its
+ * pixel memory from before the blank until video has rewritten it.
+ * wake_dispon=1 leaves display-on out of the fast wake and sends it from
+ * enable(), once video runs (the frames written since then are in GRAM),
+ * wake_dispon_ms after the DM=01 switch, in the video's front porch.
+ * wake_dm says how enable() sends the wake's DM=01 switch: 0 not at all (the
+ * panel stays on its own clock until the next blank; tearing), 1 with video
+ * stopped for it (r8i/r8j), 2 in the front porch, video kept running.
+ *
+ * r8j default wake_dm 2. Owner video 2026-12-15 22:36 (boot-r8j-panel-5,
+ * injected wakes, 7 each): white first frame on 6 of 6 with wake_dm 1, on 0
+ * of 7 with wake_dm 2; display-on after video (wake_dispon 1, DM=01 still
+ * with video stopped) left 7 of 7 white or washed. Stopping video for the
+ * switch leaves the panel, already on DM=01, without timing, and the
+ * normally-white TN shows white for longer than the 35 ms to the backlight.
+ * The front-porch send keeps the stream running; a refused send falls back
+ * to the stopped-video way.
+ */
+static unsigned int wake_dispon;
+module_param(wake_dispon, uint, 0644);
+MODULE_PARM_DESC(wake_dispon, "Fast wake display-on: 0 in prepare, before video (default); 1 in enable(), after video started (lab)");
+
+static unsigned int wake_dispon_ms = 17;
+module_param(wake_dispon_ms, uint, 0644);
+MODULE_PARM_DESC(wake_dispon_ms, "wake_dispon=1: video time before display-on, ms (default 17, one frame; max 200)");
+
+static unsigned int wake_dm = 2;
+module_param(wake_dm, uint, 0644);
+MODULE_PARM_DESC(wake_dm, "Wake DM=01 switch in enable(): 0 none (stays DM=00), 1 video stopped for it, 2 in the front porch, video kept running (default)");
+
 /* The one panel on the M3, for the rgb_timing knob. */
 static struct st7785m_panel *st7785m_one;
 static int st7785m_switch_rgb(struct st7785m_panel *ctx, const char *why);
+static int st7785m_switch_stock(struct st7785m_panel *ctx);
 
 static int rgb_timing_set(const char *val, const struct kernel_param *kp)
 {
@@ -165,10 +285,10 @@ static int rgb_timing_set(const char *val, const struct kernel_param *kp)
 
 	if (ret)
 		return ret;
-	if (!on)
-		return -EINVAL;
 	if (!READ_ONCE(st7785m_one))
 		return -ENODEV;
+	if (!on)
+		return st7785m_switch_stock(st7785m_one);
 	return st7785m_switch_rgb(st7785m_one, "rgb_timing");
 }
 
@@ -188,7 +308,7 @@ static const struct kernel_param_ops rgb_timing_ops = {
 };
 module_param_cb(rgb_timing, &rgb_timing_ops, NULL, 0644);
 MODULE_PARM_DESC(rgb_timing,
-		 "Read: the adopted panel's scan mode. Write 1: switch it to DM=01 now (lab)");
+		 "Read: the adopted panel's scan mode. Write 1: switch it to DM=01 now; 0: back to LK's DM=00 until the next blank (lab)");
 
 /* Datasheet: sleep-in to the next sleep-out. */
 #define ST7785M_SLPIN_TO_SLPOUT_US	120000
@@ -312,15 +432,18 @@ static struct st7785m_panel *to_st7785m(struct drm_panel *panel)
 	return container_of(panel, struct st7785m_panel, panel);
 }
 
-static int st7785m_write_table(struct mipi_dsi_device *dsi,
-			       const struct st7785m_command *commands,
-			       size_t count)
+static int st7785m_write_table_but(struct mipi_dsi_device *dsi,
+				   const struct st7785m_command *commands,
+				   size_t count, bool skip_dispon)
 {
 	size_t i;
 	ssize_t ret;
 
 	for (i = 0; i < count; i++) {
 		const struct st7785m_command *cmd = &commands[i];
+
+		if (skip_dispon && !cmd->generic && cmd->data[0] == MIPI_DCS_SET_DISPLAY_ON)
+			continue;
 
 		if (cmd->generic)
 			ret = mipi_dsi_generic_write(dsi, cmd->data, cmd->len);
@@ -331,6 +454,13 @@ static int st7785m_write_table(struct mipi_dsi_device *dsi,
 	}
 
 	return 0;
+}
+
+static int st7785m_write_table(struct mipi_dsi_device *dsi,
+			       const struct st7785m_command *commands,
+			       size_t count)
+{
+	return st7785m_write_table_but(dsi, commands, count, false);
 }
 
 static bool st7785m_uses_low_id(struct st7785m_panel *ctx)
@@ -550,6 +680,24 @@ static int st7785m_fast_wake(struct st7785m_panel *ctx)
 
 	ctx->gap_us = st7785m_wait_until(ctx->slpin_at, ST7785M_SLPIN_TO_SLPOUT_US);
 
+	ctx->reset_on_wake = READ_ONCE(wake_reset);
+	if (ctx->reset_on_wake) {
+		/* The active-low descriptor: 1 asserts RESX, 0 releases it. */
+		struct gpio_desc *reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
+
+		if (IS_ERR(reset))
+			return PTR_ERR(reset);
+		ret = gpiod_set_value_cansleep(reset, 1);
+		if (!ret) {
+			usleep_range(1000, 1500);
+			ret = gpiod_set_value_cansleep(reset, 0);
+		}
+		devm_gpiod_put(dev, reset);
+		if (ret)
+			return ret;
+		msleep(clamp(READ_ONCE(wake_reset_ms), 5U, 200U));
+	}
+
 	ret = mipi_dsi_generic_write(ctx->dsi, ramctrl, sizeof(ramctrl));
 	if (ret < 0)
 		return ret;
@@ -560,18 +708,23 @@ static int st7785m_fast_wake(struct st7785m_panel *ctx)
 	ctx->slpout_us = st7785m_wait_until(slpout_at,
 					    clamp(READ_ONCE(dispon_ms), 5U, 500U) * USEC_PER_MSEC);
 
-	ctx->table_on_wake = READ_ONCE(wake_table);
+	ctx->table_on_wake = READ_ONCE(wake_table) || ctx->reset_on_wake;
+	ctx->dispon_deferred = READ_ONCE(wake_dispon) == 1;
 	if (ctx->table_on_wake) {
 		/* r8j lab: the cold init's table, ending with display-on (and RAMWR). */
 		ret = ctx->low_id ?
-		      st7785m_write_table(ctx->dsi, st7785m_low_id, ARRAY_SIZE(st7785m_low_id)) :
-		      st7785m_write_table(ctx->dsi, st7785m_high_id, ARRAY_SIZE(st7785m_high_id));
+		      st7785m_write_table_but(ctx->dsi, st7785m_low_id, ARRAY_SIZE(st7785m_low_id),
+					      ctx->dispon_deferred) :
+		      st7785m_write_table_but(ctx->dsi, st7785m_high_id, ARRAY_SIZE(st7785m_high_id),
+					      ctx->dispon_deferred);
 		if (ret < 0)
 			return ret;
 	} else {
-		ret = mipi_dsi_dcs_write_buffer(ctx->dsi, dispon, sizeof(dispon));
-		if (ret < 0)
-			return ret;
+		if (!ctx->dispon_deferred) {
+			ret = mipi_dsi_dcs_write_buffer(ctx->dsi, dispon, sizeof(dispon));
+			if (ret < 0)
+				return ret;
+		}
 		/* The high-ID table ends with RAMWR after display-on; the low one does not. */
 		if (!ctx->low_id) {
 			ret = mipi_dsi_dcs_write_buffer(ctx->dsi, ramwr, sizeof(ramwr));
@@ -586,7 +739,7 @@ static int st7785m_fast_wake(struct st7785m_panel *ctx)
 	 * fails the fast wake, so do_prepare() resets and runs the full init.
 	 * About 1 ms; the maximum return size is still 1 from the readback.
 	 */
-	if (check) {
+	if (check && !ctx->dispon_deferred) {
 		u8 pm;
 
 		ret = mipi_dsi_dcs_read(ctx->dsi, MIPI_DCS_GET_POWER_MODE, &pm, 1);
@@ -615,6 +768,7 @@ static int st7785m_do_prepare(struct drm_panel *panel)
 
 	ctx->fast_err = 0;
 	ctx->dispon_pm = 0;
+	ctx->dispon_deferred = false;
 	ctx->wake_caller = pm_suspend_target_state != PM_SUSPEND_ON ? "system resume" : "modeset";
 	ctx->check_us = 0;
 	ctx->gap_us = 0;
@@ -640,7 +794,10 @@ static int st7785m_do_prepare(struct drm_panel *panel)
 	if (READ_ONCE(fast_wake) && ctx->initialised) {
 		ret = st7785m_fast_wake(ctx);
 		if (!ret) {
-			ctx->wake_path = ctx->unchecked ?
+			ctx->wake_path = ctx->reset_on_wake ?
+				(ctx->unchecked ? "fast: reset + sleep-out + table, unchecked after a failed readback" :
+						  "fast: reset + sleep-out + table") :
+				ctx->unchecked ?
 				(ctx->table_on_wake ? "fast: sleep-out + table, unchecked after a failed readback" :
 						      "fast: sleep-out, unchecked after a failed readback") :
 				(ctx->table_on_wake ? "fast: sleep-out + table" : "fast: sleep-out");
@@ -654,6 +811,7 @@ static int st7785m_do_prepare(struct drm_panel *panel)
 	ctx->sleep_regs_valid = false;
 	ctx->reads_failed = false;
 	ctx->ref_regs_valid = false;
+	ctx->dispon_deferred = false;
 	ret = st7785m_cold_init(ctx);
 	if (!ret)
 		ctx->initialised = true;
@@ -677,6 +835,13 @@ static int st7785m_fast_sleep(struct st7785m_panel *ctx)
 	int ret;
 
 	ctx->sleep_regs_valid = false;
+	if (READ_ONCE(sleep_dm00)) {
+		static const u8 ramctrl[] = { 0xb0, 0x00, ST7785M_RAMCTRL_STOCK };
+
+		ret = mipi_dsi_generic_write(ctx->dsi, ramctrl, sizeof(ramctrl));
+		if (ret < 0)
+			dev_warn(dev, "blank: RAMCTRL DM=00 failed: %d\n", ret);
+	}
 	ret = mipi_dsi_dcs_set_display_off(ctx->dsi);
 	if (ret < 0) {
 		/* As stock (03310d7ca): no sleep-in after a failed display-off. */
@@ -696,6 +861,17 @@ static int st7785m_fast_sleep(struct st7785m_panel *ctx)
 	ctx->reads_failed = false;
 	if (READ_ONCE(wake_check)) {
 		ret = st7785m_read_state(ctx, ctx->sleep_regs, ARRAY_SIZE(ctx->sleep_regs));
+		/*
+		 * r8j: a read that "succeeds" with garbage (80 80 80 40, 04 04 04
+		 * 04 on r8j after a cold init) counts as failed: RDDPM right after
+		 * sleep-in is 08 (sleep in, normal mode, display off). Armed with
+		 * garbage, the next wake's checked read hung 2 s in the DSI.
+		 */
+		if (!ret && (ctx->sleep_regs[0] & st7785m_state_masks[0]) != 0x08) {
+			dev_warn(dev, "sleep-state readback %*ph is not a sleeping panel's\n",
+				 (int)sizeof(ctx->sleep_regs), ctx->sleep_regs);
+			ret = -EPROTO;
+		}
 		ctx->sleep_regs_valid = !ret;
 		if (ret) {
 			/* Not fatal: the next wake is a fast wake without readbacks (r8j). */
@@ -713,6 +889,7 @@ static int st7785m_fast_sleep(struct st7785m_panel *ctx)
 			ctx->sleep_regs_valid = false;
 		}
 	}
+	st7785m_wait_until(ctx->slpin_at, min(READ_ONCE(sleep_hold_ms), 200U) * USEC_PER_MSEC);
 	return 0;
 }
 
@@ -809,13 +986,19 @@ static int st7785m_disable(struct drm_panel *panel)
 	return 0;
 }
 
+static ssize_t st7785m_write_in_video_type(struct st7785m_panel *ctx, u8 type, const u8 *buf,
+					   size_t len, bool vfp, bool *in_vfp);
+
 static int st7785m_enable(struct drm_panel *panel)
 {
 	static const u8 ramctrl[] = { 0xb0, 0x00, ST7785M_RAMCTRL_RGB };
+	static const u8 dispon[] = { MIPI_DCS_SET_DISPLAY_ON, 0x00 };
 	struct st7785m_panel *ctx = to_st7785m(panel);
 	unsigned int delay = min(READ_ONCE(enable_delay_ms), 500U), settle;
+	unsigned int dm = READ_ONCE(wake_dm), late_ms = 0;
+	bool dm_vfp = false, on_vfp = false, late = false;
+	ssize_t ret = 0, on_ret = 0;
 	ktime_t start = ktime_get();
-	ssize_t ret;
 
 	if (!panel->prepared) {
 		dev_err(panel->dev, "st7785m: enable: -EIO (not prepared)\n");
@@ -851,35 +1034,126 @@ static int st7785m_enable(struct drm_panel *panel)
 			 READ_ONCE(handover_rgb) ? "" : " (handover_rgb off: until the first blank)");
 		return 0;
 	}
-	ret = mipi_dsi_generic_write(ctx->dsi, ramctrl, sizeof(ramctrl));
+	/* r8j wake-white lab: wake_dm 0 keeps DM=00, 2 sends the switch in the front porch. */
+	if (dm == 0 && ctx->wake_path && !strncmp(ctx->wake_path, "fast", 4)) {
+		mutex_lock(&ctx->dm_lock);
+		ctx->dm00 = true;
+		mutex_unlock(&ctx->dm_lock);
+	} else if (dm == 2) {
+		ret = st7785m_write_in_video_type(ctx, MIPI_DSI_GENERIC_LONG_WRITE, ramctrl,
+						  sizeof(ramctrl), true, &dm_vfp);
+	} else {
+		dm = 1;
+		ret = mipi_dsi_generic_write(ctx->dsi, ramctrl, sizeof(ramctrl));
+	}
 	if (ret < 0)
 		dev_warn(panel->dev, "RAMCTRL DM=01 failed: %zd; panel scans on its own clock\n",
 			 ret);
 	settle = min(READ_ONCE(enable_settle_ms), 500U);
 	if (settle)
 		msleep(settle);
+	/*
+	 * r8j wake-white lab (wake_dispon=1): display-on once video has run for
+	 * wake_dispon_ms, in the front porch so the stream is not interrupted.
+	 */
+	if (ctx->dispon_deferred) {
+		late = true;
+		late_ms = min(READ_ONCE(wake_dispon_ms), 200U);
+		if (late_ms)
+			msleep(late_ms);
+		on_ret = st7785m_write_in_video_type(ctx, MIPI_DSI_DCS_SHORT_WRITE_PARAM, dispon,
+						     sizeof(dispon), true, &on_vfp);
+		ctx->dispon_deferred = false;
+		if (on_ret < 0)
+			dev_warn(panel->dev, "late display-on failed: %zd\n", on_ret);
+	}
 	/* r7o: the one panel timing line per wake. */
 	dev_info(panel->dev,
-		 "st7785m: wake (%s, %s): prepare %lld ms [readback %lld us, sleep-in gap %lld ms, sleep-out wait %lld ms (display-on at %u)%s, RDDPM after display-on %02x], enable %lld ms (RAMCTRL b0 %02x: %zd)\n",
+		 "st7785m: wake (%s, %s): prepare %lld ms [readback %lld us, sleep-in gap %lld ms, sleep-out wait %lld ms (%s %u)%s, RDDPM after display-on %02x], enable %lld ms (RAMCTRL b0 %02x %s: %zd%s%s)\n",
 		 ctx->wake_path, ctx->wake_caller ?: "first", ctx->prepare_us / USEC_PER_MSEC, ctx->check_us,
 		 ctx->gap_us / USEC_PER_MSEC, ctx->slpout_us / USEC_PER_MSEC,
-		 clamp(READ_ONCE(dispon_ms), 5U, 500U),
+		 late ? "table at" : "display-on at", clamp(READ_ONCE(dispon_ms), 5U, 500U),
 		 ctx->fast_err ? ", fast wake failed" : "", ctx->dispon_pm,
 		 st7785m_us_since(start) / USEC_PER_MSEC, ST7785M_RAMCTRL_RGB,
-		 ret < 0 ? ret : 0);
+		 dm == 0 ? "not sent, DM=00 kept" : dm_vfp ? "front porch" : "video stopped",
+		 ret < 0 ? ret : 0,
+		 !late ? "" : on_ret < 0 ? "; display-on in enable FAILED" :
+		 on_vfp ? "; display-on in enable, front porch" : "; display-on in enable, video stopped",
+		 late ? (late_ms ? ", after video ran" : ", at once") : "");
 	return 0;
 }
 
 /*
+ * r8j: one RAMCTRL write while video runs. vfp (rgb_switch 1) sends it in
+ * the video's vertical front porch; if the host refuses that, it goes the
+ * usual way (video stops for the command).
+ */
+static ssize_t st7785m_write_in_video_type(struct st7785m_panel *ctx, u8 type, const u8 *buf,
+					   size_t len, bool vfp, bool *in_vfp)
+{
+	struct mipi_dsi_msg msg = {
+		.channel = ctx->dsi->channel,
+		.type = type,
+		.flags = MIPI_DSI_MSG_DTT_VFP,
+		.tx_buf = buf,
+		.tx_len = len,
+	};
+	bool dcs = type == MIPI_DSI_DCS_SHORT_WRITE || type == MIPI_DSI_DCS_SHORT_WRITE_PARAM ||
+		   type == MIPI_DSI_DCS_LONG_WRITE;
+	ssize_t ret;
+
+	*in_vfp = false;
+	if (vfp) {
+		ret = ctx->dsi->host->ops->transfer(ctx->dsi->host, &msg);
+		if (ret >= 0) {
+			*in_vfp = true;
+			return ret;
+		}
+		dev_warn(&ctx->dsi->dev, "st7785m: front-porch write failed: %zd; sending it with video stopped\n",
+			 ret);
+	}
+	return dcs ? mipi_dsi_dcs_write_buffer(ctx->dsi, buf, len) :
+		     mipi_dsi_generic_write(ctx->dsi, buf, len);
+}
+
+static ssize_t st7785m_write_in_video(struct st7785m_panel *ctx, const u8 *buf, size_t len,
+				      bool vfp, bool *in_vfp)
+{
+	return st7785m_write_in_video_type(ctx, len > 2 ? MIPI_DSI_GENERIC_LONG_WRITE :
+					   MIPI_DSI_GENERIC_SHORT_WRITE_2_PARAM,
+					   buf, len, vfp, in_vfp);
+}
+
+/* r8j lab (rgb_dim_ms): step the backlight from one level to another. */
+static void st7785m_ramp(struct backlight_device *bl, int from, int to, unsigned int ms)
+{
+	unsigned int steps = max(ms / 10, 1U), i;
+
+	for (i = 1; i <= steps; i++) {
+		backlight_device_set_brightness(bl, from + (to - from) * (int)i / (int)steps);
+		msleep(ms / steps);
+	}
+}
+
+/*
  * r8j: switch the panel adopted from LK to DM=01 while video runs, as enable()
- * does on every wake. mtk_dsi sends the command between two video frames; the
- * panel's scan then follows the host frame by frame (60 Hz, no tearing).
+ * does on every wake; the panel's scan then follows the host frame by frame
+ * (60 Hz, no tearing). rgb_switch, rgb_dark_ms, rgb_dim_ms and rgbctrl are
+ * the lab's candidates for hiding the switch.
  */
 static int st7785m_switch_rgb(struct st7785m_panel *ctx, const char *why)
 {
 	static const u8 ramctrl[] = { 0xb0, 0x00, ST7785M_RAMCTRL_RGB };
-	ktime_t start = ktime_get();
+	struct backlight_device *bl = ctx->panel.backlight;
+	unsigned int dark = min(READ_ONCE(rgb_dark_ms), 500U);
+	unsigned int dim = min(READ_ONCE(rgb_dim_ms), 1000U);
+	bool vfp = READ_ONCE(rgb_switch) == 1, in_vfp = false, ctrl_vfp = false;
+	char ctrl_note[40] = "";
+	u8 p[3];
+	int level = 0;
+	s64 took;
 	ssize_t ret;
+	ktime_t start;
 
 	mutex_lock(&ctx->dm_lock);
 	if (!ctx->dm00) {
@@ -887,16 +1161,72 @@ static int st7785m_switch_rgb(struct st7785m_panel *ctx, const char *why)
 		dev_info(&ctx->dsi->dev, "st7785m: %s: panel already on DM=01 (or blank)\n", why);
 		return 0;
 	}
-	ret = mipi_dsi_generic_write(ctx->dsi, ramctrl, sizeof(ramctrl));
+	/* Only hide it behind a backlight that is on. */
+	if (bl && !backlight_is_blank(bl))
+		level = bl->props.brightness;
+	if (!level)
+		dark = dim = 0;
+	if (dim)
+		st7785m_ramp(bl, level, 0, dim);
+	else if (dark)
+		backlight_disable(bl);
+
+	if (sscanf(rgbctrl, "%hhx %hhx %hhx", &p[0], &p[1], &p[2]) == 3) {
+		const u8 b1[] = { 0xb1, 0x00, p[0], 0x00, p[1], 0x00, p[2] };
+
+		ret = st7785m_write_in_video(ctx, b1, sizeof(b1), vfp, &ctrl_vfp);
+		snprintf(ctrl_note, sizeof(ctrl_note), ", RGBCTRL %02x %02x %02x: %zd",
+			 p[0], p[1], p[2], ret < 0 ? ret : 0);
+	}
+	start = ktime_get();
+	ret = st7785m_write_in_video(ctx, ramctrl, sizeof(ramctrl), vfp, &in_vfp);
+	took = st7785m_us_since(start);
 	if (ret >= 0)
 		ctx->dm00 = false;
+
+	if (dim) {
+		msleep(34);
+		st7785m_ramp(bl, 0, level, dim);
+	} else if (dark) {
+		msleep(dark);
+		backlight_enable(bl);
+	}
 	mutex_unlock(&ctx->dm_lock);
 	if (ret < 0)
 		dev_warn(&ctx->dsi->dev, "st7785m: %s: RAMCTRL DM=01 failed: %zd; still DM=00 until the first blank\n",
 			 why, ret);
 	else
-		dev_info(&ctx->dsi->dev, "st7785m: %s: RAMCTRL DM=01 on the adopted panel (b0 %02x) in %lld us\n",
-			 why, ST7785M_RAMCTRL_RGB, st7785m_us_since(start));
+		dev_info(&ctx->dsi->dev, "st7785m: %s: RAMCTRL DM=01 on the adopted panel (b0 %02x) in %lld us (%s%s%s)\n",
+			 why, ST7785M_RAMCTRL_RGB, took,
+			 in_vfp ? "in the front porch, video kept running" : "video stopped for it",
+			 dim ? ", backlight dimmed through it" : dark ? ", backlight off across it" : "",
+			 ctrl_note);
+	return ret < 0 ? ret : 0;
+}
+
+/*
+ * r8j lab (rgb_timing=0): put the lit panel back on LK's DM=00, so the switch
+ * can be tried again without a reboot. Cleared like the adopted state, by
+ * the next blank.
+ */
+static int st7785m_switch_stock(struct st7785m_panel *ctx)
+{
+	static const u8 ramctrl[] = { 0xb0, 0x00, ST7785M_RAMCTRL_STOCK };
+	bool in_vfp;
+	ssize_t ret;
+
+	mutex_lock(&ctx->dm_lock);
+	if (ctx->dm00 || !ctx->panel.prepared) {
+		mutex_unlock(&ctx->dm_lock);
+		dev_info(&ctx->dsi->dev, "st7785m: rgb_timing: panel already on DM=00 (or blank)\n");
+		return 0;
+	}
+	ret = st7785m_write_in_video(ctx, ramctrl, sizeof(ramctrl), READ_ONCE(rgb_switch) == 1, &in_vfp);
+	if (ret >= 0)
+		ctx->dm00 = true;
+	mutex_unlock(&ctx->dm_lock);
+	dev_info(&ctx->dsi->dev, "st7785m: rgb_timing: RAMCTRL DM=00 (b0 %02x): %zd%s\n",
+		 ST7785M_RAMCTRL_STOCK, ret < 0 ? ret : 0, in_vfp ? " (front porch)" : "");
 	return ret < 0 ? ret : 0;
 }
 

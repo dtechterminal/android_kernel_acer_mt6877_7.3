@@ -20,6 +20,11 @@ struct drm_dsc_picture_parameter_set;
 #define MIPI_DSI_MSG_REQ_ACK	BIT(0)
 /* use Low Power Mode to transmit message */
 #define MIPI_DSI_MSG_USE_LPM	BIT(1)
+/*
+ * DTT (MT6877): send this write inside the video stream's vertical front
+ * porch instead of stopping video for it. Hosts without support fail it.
+ */
+#define MIPI_DSI_MSG_DTT_VFP	BIT(7)
 
 /**
  * struct mipi_dsi_msg - read/write DSI buffer
