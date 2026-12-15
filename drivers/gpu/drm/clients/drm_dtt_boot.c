@@ -58,6 +58,7 @@
 #include <linux/kthread.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -1103,10 +1104,23 @@ static ssize_t icons_show(struct kobject *kobj, struct kobj_attribute *attr, cha
 	return n;
 }
 
+/* r8j: told once, at the shell's handover (the st7785m panel's DM=01 switch). */
+static BLOCKING_NOTIFIER_HEAD(dtt_boot_handover_chain);
+
+int dtt_boot_register_handover_notifier(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_register(&dtt_boot_handover_chain, nb);
+}
+
+int dtt_boot_unregister_handover_notifier(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_unregister(&dtt_boot_handover_chain, nb);
+}
+
 static ssize_t handover_store(struct kobject *kobj, struct kobj_attribute *attr,
 			      const char *buf, size_t count)
 {
-	bool on;
+	bool on, first = false;
 
 	if (kstrtobool(buf, &on) || !on)
 		return -EINVAL;
@@ -1115,6 +1129,7 @@ static ssize_t handover_store(struct kobject *kobj, struct kobj_attribute *attr,
 		char what[48];
 
 		WRITE_ONCE(handed_over, true);
+		first = true;
 		snprintf(what, sizeof(what), "handover by %s/%d", current->comm,
 			 task_pid_nr(current));
 		dtt_boot_log_state(what);
@@ -1122,6 +1137,8 @@ static ssize_t handover_store(struct kobject *kobj, struct kobj_attribute *attr,
 	mutex_unlock(&dtt_boot_lock);
 	/* The thread sees handed_over and ends; it draws nothing more. */
 	dtt_boot_kick();
+	if (first)
+		blocking_notifier_call_chain(&dtt_boot_handover_chain, 0, NULL);
 	return count;
 }
 

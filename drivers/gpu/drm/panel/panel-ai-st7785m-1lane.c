@@ -9,12 +9,14 @@
 #include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
 #include <linux/delay.h>
+#include <linux/dtt_boot_progress.h>
 #include <linux/gpio/consumer.h>
 #include <linux/iio/consumer.h>
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/property.h>
 #include <linux/suspend.h>
@@ -52,6 +54,16 @@ struct st7785m_panel {
 	u8 dispon_pm;
 	int fast_err;
 	s64 prepare_us, check_us, gap_us, slpout_us;
+	/*
+	 * r8j: the panel adopted from LK still runs LK's RAMCTRL DM=00 (it scans
+	 * GRAM on its own oscillator, about 39 Hz with C6 7f, so motion is not
+	 * locked to the host's 60 Hz). Cleared by the switch to DM=01 at the
+	 * shell's handover (or rgb_timing), or by the first blank. dm_lock
+	 * serialises that switch against enable() and the blank.
+	 */
+	bool dm00;
+	struct mutex dm_lock;
+	struct notifier_block handover_nb;
 #if IS_ENABLED(CONFIG_DRM_PANEL_AI_ST7785M_M3_LAB)
 	struct mutex lab_lock;
 	char lab_last[160];
@@ -90,6 +102,47 @@ static unsigned int enable_delay_ms;
 module_param(enable_delay_ms, uint, 0644);
 MODULE_PARM_DESC(enable_delay_ms,
 		 "Delay at the start of enable(), ms (stock 100; default 0, max 500)");
+
+static bool handover_rgb = true;
+module_param(handover_rgb, bool, 0644);
+MODULE_PARM_DESC(handover_rgb,
+		 "Switch the panel adopted from LK to DM=01 (host-timed scan) at the shell's handover (default: on); off: at its first blank, as r8i");
+
+/* The one panel on the M3, for the rgb_timing knob. */
+static struct st7785m_panel *st7785m_one;
+static int st7785m_switch_rgb(struct st7785m_panel *ctx, const char *why);
+
+static int rgb_timing_set(const char *val, const struct kernel_param *kp)
+{
+	bool on;
+	int ret = kstrtobool(val, &on);
+
+	if (ret)
+		return ret;
+	if (!on)
+		return -EINVAL;
+	if (!READ_ONCE(st7785m_one))
+		return -ENODEV;
+	return st7785m_switch_rgb(st7785m_one, "rgb_timing");
+}
+
+static int rgb_timing_get(char *buf, const struct kernel_param *kp)
+{
+	struct st7785m_panel *ctx = READ_ONCE(st7785m_one);
+
+	if (!ctx)
+		return sysfs_emit(buf, "no panel\n");
+	return sysfs_emit(buf, "%s\n", READ_ONCE(ctx->dm00) ?
+			  "DM=00 (adopted from LK, own oscillator)" : "DM=01 (host-timed)");
+}
+
+static const struct kernel_param_ops rgb_timing_ops = {
+	.set = rgb_timing_set,
+	.get = rgb_timing_get,
+};
+module_param_cb(rgb_timing, &rgb_timing_ops, NULL, 0644);
+MODULE_PARM_DESC(rgb_timing,
+		 "Read: the adopted panel's scan mode. Write 1: switch it to DM=01 now (lab)");
 
 /* Datasheet: sleep-in to the next sleep-out. */
 #define ST7785M_SLPIN_TO_SLPOUT_US	120000
@@ -623,7 +676,13 @@ static int st7785m_unprepare(struct drm_panel *panel)
 {
 	struct st7785m_panel *ctx = to_st7785m(panel);
 	ktime_t start = ktime_get();
-	int ret = st7785m_do_unprepare(panel);
+	int ret;
+
+	/* r8j: no DM=01 switch may race the sleep-in; the next wake sets DM=01. */
+	mutex_lock(&ctx->dm_lock);
+	ctx->dm00 = false;
+	ret = st7785m_do_unprepare(panel);
+	mutex_unlock(&ctx->dm_lock);
 
 	if (ctx->initialised)
 		dev_info(panel->dev,
@@ -678,7 +737,11 @@ static int st7785m_enable(struct drm_panel *panel)
 	 * first blank; the next wake's enable switches it with the backlight off.
 	 */
 	if (ctx->wake_path && !strcmp(ctx->wake_path, "adopt LK panel")) {
-		dev_info(panel->dev, "st7785m: enable: kept LK's RAMCTRL (DM=00) on the adopted panel\n");
+		mutex_lock(&ctx->dm_lock);
+		ctx->dm00 = true;
+		mutex_unlock(&ctx->dm_lock);
+		dev_info(panel->dev, "st7785m: enable: kept LK's RAMCTRL (DM=00) on the adopted panel until the shell's handover%s\n",
+			 READ_ONCE(handover_rgb) ? "" : " (handover_rgb off: until the first blank)");
 		return 0;
 	}
 	ret = mipi_dsi_generic_write(ctx->dsi, ramctrl, sizeof(ramctrl));
@@ -694,6 +757,45 @@ static int st7785m_enable(struct drm_panel *panel)
 		 st7785m_us_since(start) / USEC_PER_MSEC, ST7785M_RAMCTRL_RGB,
 		 ret < 0 ? ret : 0);
 	return 0;
+}
+
+/*
+ * r8j: switch the panel adopted from LK to DM=01 while video runs, as enable()
+ * does on every wake. mtk_dsi sends the command between two video frames; the
+ * panel's scan then follows the host frame by frame (60 Hz, no tearing).
+ */
+static int st7785m_switch_rgb(struct st7785m_panel *ctx, const char *why)
+{
+	static const u8 ramctrl[] = { 0xb0, 0x00, ST7785M_RAMCTRL_RGB };
+	ktime_t start = ktime_get();
+	ssize_t ret;
+
+	mutex_lock(&ctx->dm_lock);
+	if (!ctx->dm00) {
+		mutex_unlock(&ctx->dm_lock);
+		dev_info(&ctx->dsi->dev, "st7785m: %s: panel already on DM=01 (or blank)\n", why);
+		return 0;
+	}
+	ret = mipi_dsi_generic_write(ctx->dsi, ramctrl, sizeof(ramctrl));
+	if (ret >= 0)
+		ctx->dm00 = false;
+	mutex_unlock(&ctx->dm_lock);
+	if (ret < 0)
+		dev_warn(&ctx->dsi->dev, "st7785m: %s: RAMCTRL DM=01 failed: %zd; still DM=00 until the first blank\n",
+			 why, ret);
+	else
+		dev_info(&ctx->dsi->dev, "st7785m: %s: RAMCTRL DM=01 on the adopted panel (b0 %02x) in %lld us\n",
+			 why, ST7785M_RAMCTRL_RGB, st7785m_us_since(start));
+	return ret < 0 ? ret : 0;
+}
+
+static int st7785m_handover(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct st7785m_panel *ctx = container_of(nb, struct st7785m_panel, handover_nb);
+
+	if (READ_ONCE(handover_rgb))
+		st7785m_switch_rgb(ctx, "handover");
+	return NOTIFY_OK;
 }
 
 static int st7785m_get_modes(struct drm_panel *panel,
@@ -1062,6 +1164,9 @@ static int st7785m_probe(struct mipi_dsi_device *dsi)
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot deassert active-low reset\n");
 
+	ret = devm_mutex_init(dev, &ctx->dm_lock);
+	if (ret)
+		return ret;
 	ctx->panel.prepare_prev_first = true;
 	mipi_dsi_set_drvdata(dsi, ctx);
 	dsi->lanes = 1;
@@ -1081,9 +1186,14 @@ static int st7785m_probe(struct mipi_dsi_device *dsi)
 	drm_panel_add(&ctx->panel);
 
 	ret = mipi_dsi_attach(dsi);
-	if (ret)
+	if (ret) {
 		drm_panel_remove(&ctx->panel);
-	return ret;
+		return ret;
+	}
+	ctx->handover_nb.notifier_call = st7785m_handover;
+	dtt_boot_register_handover_notifier(&ctx->handover_nb);
+	WRITE_ONCE(st7785m_one, ctx);
+	return 0;
 }
 
 static void st7785m_remove(struct mipi_dsi_device *dsi)
@@ -1091,6 +1201,8 @@ static void st7785m_remove(struct mipi_dsi_device *dsi)
 	struct st7785m_panel *ctx = mipi_dsi_get_drvdata(dsi);
 	int ret;
 
+	WRITE_ONCE(st7785m_one, NULL);
+	dtt_boot_unregister_handover_notifier(&ctx->handover_nb);
 	if (dsi->attached) {
 		ret = mipi_dsi_detach(dsi);
 		if (ret)
