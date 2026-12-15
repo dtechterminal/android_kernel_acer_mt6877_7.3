@@ -185,10 +185,12 @@ MODULE_PARM_DESC(sleep_dm00, "Fast blank: RAMCTRL DM=00 (the panel's own clock) 
  * The panel is in sleep-in when the fast wake starts, so after reset it
  * takes commands 5 ms later (datasheet), not the cold path's 470 ms. The
  * reset brings back the power-on registers, so the table is always sent.
+ * r8j default on: 20 of 20 wakes (lab-r8j-3, 2026-12-15) took this path
+ * with no DSI error, prepare 130-138 ms against 121-132 ms without it.
  */
-static bool wake_reset;
+static bool wake_reset = true;
 module_param(wake_reset, bool, 0644);
-MODULE_PARM_DESC(wake_reset, "Fast wake: reset the panel before sleep-out, then the full table (default: off)");
+MODULE_PARM_DESC(wake_reset, "Fast wake: reset the panel before sleep-out, then the full table (default: on)");
 
 static unsigned int wake_reset_ms = 5;
 module_param(wake_reset_ms, uint, 0644);
