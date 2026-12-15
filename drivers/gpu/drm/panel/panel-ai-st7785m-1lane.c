@@ -48,6 +48,8 @@ struct st7785m_panel {
 	bool reads_failed;
 	/* This wake skipped the readbacks for that reason. */
 	bool unchecked;
+	/* r8j lab: this fast wake re-sent the init table (wake_table). */
+	bool table_on_wake;
 	/*
 	 * The first readback after a cold init or the LK handover: later
 	 * blanks must match it too, so a state lost while the panel was on
@@ -123,6 +125,24 @@ MODULE_PARM_DESC(dispon_ms, "Fast wake: sleep-out to display-on, ms (default 120
 static unsigned int enable_settle_ms;
 module_param(enable_settle_ms, uint, 0644);
 MODULE_PARM_DESC(enable_settle_ms, "Wait after enable()'s RAMCTRL DM=01, ms (default 0, max 500)");
+
+/*
+ * r8j wake-white: on r8i the owner sees the white flash only after a fast
+ * wake, never after the cold init (reset, sleep-out, the full table), with
+ * about the same time from sleep-out and display-on to the backlight. Two
+ * more lab knobs, off by default, test what the cold path does differently:
+ * wake_table re-sends the init table after the fast wake's sleep-out (in
+ * place of its display-on and RAMWR; the table ends with both), and
+ * cold_timing=1 runs the cold init with the datasheet's reset timing (10 ms
+ * low, 120 ms before sleep-out) instead of Acer's 470 ms of reset delays.
+ */
+static bool wake_table;
+module_param(wake_table, bool, 0644);
+MODULE_PARM_DESC(wake_table, "Fast wake: re-send the init table after sleep-out (default: off)");
+
+static unsigned int cold_timing;
+module_param(cold_timing, uint, 0644);
+MODULE_PARM_DESC(cold_timing, "Cold init reset delays: 0 Acer's (default, about 470 ms), 1 the datasheet's (about 130 ms)");
 
 static unsigned int enable_delay_ms;
 module_param(enable_delay_ms, uint, 0644);
@@ -417,21 +437,37 @@ static int st7785m_cold_init(struct st7785m_panel *ctx)
 	reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
 	if (IS_ERR(reset))
 		return dev_err_probe(dev, PTR_ERR(reset), "reset unavailable\n");
-	usleep_range(10000, 11000);
-	ret = gpiod_set_value_cansleep(reset, 0);
-	if (ret)
-		goto reset_on_gpio_error;
-	msleep(120);
-	ret = gpiod_set_value_cansleep(reset, 1);
-	if (ret)
-		goto reset_on_gpio_error;
-	msleep(100);
-	ret = gpiod_set_value_cansleep(reset, 0);
-	if (ret)
-		goto reset_on_gpio_error;
-	msleep(120);
-	devm_gpiod_put(dev, reset);
-	msleep(120);
+	if (READ_ONCE(cold_timing) == 1) {
+		/*
+		 * r8j lab: the datasheet's timing. RESX low at least 10 us, then
+		 * 5 ms before any command and 120 ms before sleep-out.
+		 */
+		ret = gpiod_set_value_cansleep(reset, 1);
+		if (ret)
+			goto reset_on_gpio_error;
+		usleep_range(10000, 11000);
+		ret = gpiod_set_value_cansleep(reset, 0);
+		if (ret)
+			goto reset_on_gpio_error;
+		devm_gpiod_put(dev, reset);
+		msleep(120);
+	} else {
+		usleep_range(10000, 11000);
+		ret = gpiod_set_value_cansleep(reset, 0);
+		if (ret)
+			goto reset_on_gpio_error;
+		msleep(120);
+		ret = gpiod_set_value_cansleep(reset, 1);
+		if (ret)
+			goto reset_on_gpio_error;
+		msleep(100);
+		ret = gpiod_set_value_cansleep(reset, 0);
+		if (ret)
+			goto reset_on_gpio_error;
+		msleep(120);
+		devm_gpiod_put(dev, reset);
+		msleep(120);
+	}
 
 	ret = mipi_dsi_dcs_write_buffer(ctx->dsi, wake, sizeof(wake));
 	if (ret >= 0) {
@@ -524,14 +560,24 @@ static int st7785m_fast_wake(struct st7785m_panel *ctx)
 	ctx->slpout_us = st7785m_wait_until(slpout_at,
 					    clamp(READ_ONCE(dispon_ms), 5U, 500U) * USEC_PER_MSEC);
 
-	ret = mipi_dsi_dcs_write_buffer(ctx->dsi, dispon, sizeof(dispon));
-	if (ret < 0)
-		return ret;
-	/* The high-ID table ends with RAMWR after display-on; the low one does not. */
-	if (!ctx->low_id) {
-		ret = mipi_dsi_dcs_write_buffer(ctx->dsi, ramwr, sizeof(ramwr));
+	ctx->table_on_wake = READ_ONCE(wake_table);
+	if (ctx->table_on_wake) {
+		/* r8j lab: the cold init's table, ending with display-on (and RAMWR). */
+		ret = ctx->low_id ?
+		      st7785m_write_table(ctx->dsi, st7785m_low_id, ARRAY_SIZE(st7785m_low_id)) :
+		      st7785m_write_table(ctx->dsi, st7785m_high_id, ARRAY_SIZE(st7785m_high_id));
 		if (ret < 0)
 			return ret;
+	} else {
+		ret = mipi_dsi_dcs_write_buffer(ctx->dsi, dispon, sizeof(dispon));
+		if (ret < 0)
+			return ret;
+		/* The high-ID table ends with RAMWR after display-on; the low one does not. */
+		if (!ctx->low_id) {
+			ret = mipi_dsi_dcs_write_buffer(ctx->dsi, ramwr, sizeof(ramwr));
+			if (ret < 0)
+				return ret;
+		}
 	}
 	/*
 	 * r8e wake-white: check that display-on took. RDDPM must show booster
@@ -595,7 +641,9 @@ static int st7785m_do_prepare(struct drm_panel *panel)
 		ret = st7785m_fast_wake(ctx);
 		if (!ret) {
 			ctx->wake_path = ctx->unchecked ?
-				"fast: sleep-out, unchecked after a failed readback" : "fast: sleep-out";
+				(ctx->table_on_wake ? "fast: sleep-out + table, unchecked after a failed readback" :
+						      "fast: sleep-out, unchecked after a failed readback") :
+				(ctx->table_on_wake ? "fast: sleep-out + table" : "fast: sleep-out");
 			return 0;
 		}
 		ctx->fast_err = ret;
@@ -609,7 +657,11 @@ static int st7785m_do_prepare(struct drm_panel *panel)
 	ret = st7785m_cold_init(ctx);
 	if (!ret)
 		ctx->initialised = true;
-	ctx->wake_path = ctx->fast_err ? "cold after fast-wake error" : "cold: reset and full init";
+	if (READ_ONCE(cold_timing) == 1)
+		ctx->wake_path = ctx->fast_err ? "cold after fast-wake error, datasheet reset" :
+						 "cold: reset and full init, datasheet reset";
+	else
+		ctx->wake_path = ctx->fast_err ? "cold after fast-wake error" : "cold: reset and full init";
 	return ret;
 }
 
