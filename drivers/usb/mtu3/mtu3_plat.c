@@ -399,7 +399,7 @@ static int mtu3_probe(struct platform_device *pdev)
 		}
 		/* Device only: do not follow the ID pin. */
 		ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_DEVICE);
-#ifdef CONFIG_M3_LAB_USB_DEVICE
+#ifdef CONFIG_M3_USB_DEVICE_CONNECT
 		m3_lab_usb_start(ssusb);
 #endif
 		break;

@@ -658,17 +658,28 @@ config M3_DIAG_USB_CONSOLE
 	  dropped bytes), so a log read later shows why a host saw nothing.
 	  Never enable this in a release image.
 
-config M3_LAB_USB_DEVICE
-	bool "Acer M3 lab USB device-mode connect settings"
+config M3_USB_DEVICE_CONNECT
+	bool "Acer M3 USB device-mode connect settings"
 	depends on USB_MTU3=y && (USB_MTU3_GADGET || USB_MTU3_DUAL_ROLE) && PHY_MTK_TPHY
 	help
-	  Lab-only, for a peripheral-only usb0 (dr_mode = "peripheral").
-	  Applies the stock 4.19 device-mode settings before the first D+
-	  pull-up: "mediatek,force-vbus" (MAC VBUS forced on at every gadget
-	  start) and, unless mtu3.m3_lab_phy_session=0, the U2 PHY session
-	  forced valid at probe. Logs IPPC, MAC, U2 PHY and MT6360 BC1.2
-	  state ("m3_usb:") at probe and every 10 s, plus the UDC core's
-	  "m3_udc:" lines. Never enable this in a release image.
+	  For the M3's peripheral-only usb0 (dr_mode = "peripheral"), which
+	  the release board DTB has. Applies the stock 4.19 device-mode
+	  settings before the first D+ pull-up: "mediatek,force-vbus" (MAC
+	  VBUS forced on at every gadget start) and, unless
+	  mtu3.m3_lab_phy_session=0, the U2 PHY session forced valid at
+	  probe. Without them the MAC never sees VBUS and no host enumerates
+	  the gadget (round 5g), so NCM tethering and recovery USB need this.
+	  Logs one "m3_usb: device mode" line at probe.
+
+config M3_LAB_USB_DEVICE
+	bool "Acer M3 lab USB device-mode state log"
+	depends on USB_MTU3=y && (USB_MTU3_GADGET || USB_MTU3_DUAL_ROLE) && PHY_MTK_TPHY
+	select M3_USB_DEVICE_CONNECT
+	help
+	  Lab-only. Logs IPPC, MAC, U2 PHY and MT6360 BC1.2 state
+	  ("m3_usb:") at probe and every 10 s, plus the UDC core's "m3_udc:"
+	  lines. The connect settings themselves are M3_USB_DEVICE_CONNECT.
+	  Never enable this in a release image.
 
 config M3_LAB_TOUCH_LOG
 	bool "Acer M3 lab touch and I2C bring-up log"

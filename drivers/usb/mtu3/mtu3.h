@@ -456,7 +456,7 @@ void mtu3_resume_grace(struct mtu3 *mtu);
 irqreturn_t mtu3_ep0_isr(struct mtu3 *mtu);
 extern const struct usb_ep_ops mtu3_ep0_ops;
 
-#ifdef CONFIG_M3_LAB_USB_DEVICE
+#ifdef CONFIG_M3_USB_DEVICE_CONNECT
 void m3_lab_usb_start(struct ssusb_mtk *ssusb);
 void m3_lab_force_vbus(struct mtu3 *mtu);
 #endif

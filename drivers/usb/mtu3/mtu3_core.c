@@ -359,7 +359,7 @@ void mtu3_start(struct mtu3 *mtu)
 
 	mtu3_dev_power_on(mtu);
 	mtu3_csr_init(mtu);
-#ifdef CONFIG_M3_LAB_USB_DEVICE
+#ifdef CONFIG_M3_USB_DEVICE_CONNECT
 	m3_lab_force_vbus(mtu);
 #endif
 	mtu3_set_speed(mtu, mtu->speed);
@@ -1085,10 +1085,10 @@ int ssusb_gadget_resume(struct ssusb_mtk *ssusb, pm_message_t msg)
 	return 0;
 }
 
-#ifdef CONFIG_M3_LAB_USB_DEVICE
+#ifdef CONFIG_M3_USB_DEVICE_CONNECT
 /*
- * Lab only (round 5h): the stock 4.19 MediaTek device-mode connect settings, applied before
- * the first D+ pull-up and never toggled later.
+ * M3_USB_DEVICE_CONNECT (round 5h; release since r8f): the stock 4.19 MediaTek device-mode
+ * connect settings, applied before the first D+ pull-up and never toggled later.
  *  - "mediatek,force-vbus" as stock ssusb_set_force_vbus(): U2 port OTG_SEL off and
  *    U3D_MISC_CTRL VBUS_FRC_EN | VBUS_ON, from mtu3_start() after the device MAC is powered
  *    (round 5g: this alone made a host enumerate the gadget; the MAC never saw VBUS).
@@ -1096,8 +1096,9 @@ int ssusb_gadget_resume(struct ssusb_mtk *ssusb, pm_message_t msg)
  *    FORCE_VBUSVALID/SESSEND/BVALID/AVALID/IDDIG with VBUSVALID/BVALID/AVALID/IDDIG on and
  *    SESSEND off, as stock phy_init_soc()/phy_recover(). 5g applied it on a live link
  *    without losing the device.
- * At probe and every 10 s, "m3_usb:" lines dump IPPC, MAC, U2 PHY (DMON1 line state,
- * VBUSVALID, AVALID, BVALID, SESSEND, IDDIG) and MT6360 DEVICE_TYPE (BC1.2 USBCHGEN).
+ * Lab only (M3_LAB_USB_DEVICE): at probe and every 10 s, "m3_usb:" lines dump IPPC, MAC,
+ * U2 PHY (DMON1 line state, VBUSVALID, AVALID, BVALID, SESSEND, IDDIG) and MT6360
+ * DEVICE_TYPE (BC1.2 USBCHGEN).
  */
 #include <linux/of_platform.h>
 #include <linux/phy/phy.h>
@@ -1118,10 +1119,12 @@ module_param(m3_lab_phy_session, bool, 0444);
 
 static struct ssusb_mtk *m3_ssusb;
 static void __iomem *m3_u2com;
-static struct regmap *m3_pmu;
 static unsigned int m3_vbus_forced;
+#ifdef CONFIG_M3_LAB_USB_DEVICE
+static struct regmap *m3_pmu;
 static void m3_lab_tick(struct work_struct *work);
 static DECLARE_DELAYED_WORK(m3_lab_work, m3_lab_tick);
+#endif
 
 /* From mtu3_start(), with mtu->lock held, right after the device MAC is powered on. */
 void m3_lab_force_vbus(struct mtu3 *mtu)
@@ -1133,6 +1136,7 @@ void m3_lab_force_vbus(struct mtu3 *mtu)
 	m3_vbus_forced++;
 }
 
+#ifdef CONFIG_M3_LAB_USB_DEVICE
 static void m3_lab_dump(const char *why)
 {
 	struct ssusb_mtk *ssusb = m3_ssusb;
@@ -1193,12 +1197,14 @@ static void m3_lab_tick(struct work_struct *work)
 	m3_lab_dump(why);
 	queue_delayed_work(system_dfl_wq, &m3_lab_work, 10 * HZ);
 }
+#else
+static inline void m3_lab_dump(const char *why) { }
+#endif
 
 /* From mtu3_probe() in peripheral mode, after the gadget is registered. */
 void m3_lab_usb_start(struct ssusb_mtk *ssusb)
 {
 	struct device_node *np;
-	struct platform_device *pdev;
 
 	if (m3_ssusb || !ssusb->u3d)
 		return;
@@ -1210,17 +1216,28 @@ void m3_lab_usb_start(struct ssusb_mtk *ssusb)
 		if (base)
 			m3_u2com = base + 0x300;
 	}
-	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6360-chg");
-	pdev = np ? of_find_device_by_node(np) : NULL;
-	if (pdev && pdev->dev.parent)
-		m3_pmu = dev_get_regmap(pdev->dev.parent, NULL);
-	if (pdev)
-		put_device(&pdev->dev);
-	of_node_put(np);
+#ifdef CONFIG_M3_LAB_USB_DEVICE
+	{
+		struct platform_device *pdev;
+
+		np = of_find_compatible_node(NULL, NULL, "mediatek,mt6360-chg");
+		pdev = np ? of_find_device_by_node(np) : NULL;
+		if (pdev && pdev->dev.parent)
+			m3_pmu = dev_get_regmap(pdev->dev.parent, NULL);
+		if (pdev)
+			put_device(&pdev->dev);
+		of_node_put(np);
+	}
 	pr_info("m3_usb: lab device mode: force-vbus %s at gadget start, phy session %s; u2 phy %s, mt6360 %s\n",
 		of_property_read_bool(ssusb->dev->of_node, "mediatek,force-vbus") ? "on" : "OFF (no DT property)",
 		m3_lab_phy_session ? "forced" : "left to the PHY",
 		m3_u2com ? "mapped" : "NOT mapped", m3_pmu ? "found" : "not found");
+#else
+	pr_info("m3_usb: device mode: force-vbus %s at gadget start, phy session %s; u2 phy %s\n",
+		of_property_read_bool(ssusb->dev->of_node, "mediatek,force-vbus") ? "on" : "OFF (no DT property)",
+		m3_lab_phy_session ? "forced" : "left to the PHY",
+		m3_u2com ? "mapped" : "NOT mapped");
+#endif
 	m3_lab_dump("probe");
 	if (m3_u2com && m3_lab_phy_session) {
 		u32 v = readl(m3_u2com + M3_U2_DTM1);
@@ -1231,6 +1248,8 @@ void m3_lab_usb_start(struct ssusb_mtk *ssusb)
 		writel(v, m3_u2com + M3_U2_DTM1);
 		m3_lab_dump("phy-session");
 	}
+#ifdef CONFIG_M3_LAB_USB_DEVICE
 	queue_delayed_work(system_dfl_wq, &m3_lab_work, 10 * HZ);
+#endif
 }
 #endif
