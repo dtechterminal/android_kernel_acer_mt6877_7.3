@@ -20,6 +20,16 @@ struct bct3220 {
 	int applied_level;
 };
 
+/*
+ * r8j wake-white lab: hold a light-up from dark (0 -> level) for N ms before
+ * the enable line goes high. The writer (the shell, one vblank after its first
+ * wake frame) blocks for that time while video keeps running, so the panel has
+ * shown its first frames for N ms longer before it is lit. 0: off (default).
+ */
+static unsigned int wake_hold_ms;
+module_param(wake_hold_ms, uint, 0644);
+MODULE_PARM_DESC(wake_hold_ms, "Light-up from dark: wait N ms before the enable line goes high (lab; default 0, max 500)");
+
 static int bct3220_program(struct bct3220 *chip, int level)
 {
 	unsigned long flags;
@@ -93,7 +103,18 @@ static int bct3220_update_status(struct backlight_device *backlight)
 	if (level && level == chip->applied_level)
 		return 0;
 
-	ret = bct3220_program(chip, level);
+	/* r8j wake-white: one line per light-up from dark, for the wake order in dmesg. */
+	if (level && chip->applied_level == 0) {
+		unsigned int hold = min(READ_ONCE(wake_hold_ms), 500U);
+
+		if (hold)
+			msleep(hold);
+		ret = bct3220_program(chip, level);
+		dev_info(&backlight->dev, "lit from dark: level %d%s: %d\n", level,
+			 hold ? ", held by wake_hold_ms" : "", ret);
+	} else {
+		ret = bct3220_program(chip, level);
+	}
 	if (ret) {
 		chip->applied_level = -1;
 		bct3220_program(chip, 0);
