@@ -669,7 +669,18 @@ static int st7785m_enable(struct drm_panel *panel)
 	 * Video mode runs by now, so the panel has a timing source: switch
 	 * it from stock DM=00 (tables, LK's init and the fast wake) to DM=01
 	 * here, on every enable; mtk_dsi sends it between two video frames.
+	 *
+	 * Except on the panel adopted from LK (dtt-os r8f-bootbar): LK runs it
+	 * with DM=00 and its boot frame is on the glass. The switch stops video
+	 * for the command and re-times the panel, which showed on the phone as
+	 * a partly black frame and the boot screen moving by about 4 px at the
+	 * LK -> kernel handover. The adopted panel keeps LK's DM=00 until its
+	 * first blank; the next wake's enable switches it with the backlight off.
 	 */
+	if (ctx->wake_path && !strcmp(ctx->wake_path, "adopt LK panel")) {
+		dev_info(panel->dev, "st7785m: enable: kept LK's RAMCTRL (DM=00) on the adopted panel\n");
+		return 0;
+	}
 	ret = mipi_dsi_generic_write(ctx->dsi, ramctrl, sizeof(ramctrl));
 	if (ret < 0)
 		dev_warn(panel->dev, "RAMCTRL DM=01 failed: %zd; panel scans on its own clock\n",
