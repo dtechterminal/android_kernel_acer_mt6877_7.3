@@ -155,6 +155,25 @@ static bool wake_table = true;
 module_param(wake_table, bool, 0644);
 MODULE_PARM_DESC(wake_table, "Fast wake: re-send the init table after sleep-out (default: on); off: display-on and RAMWR only, as r8i");
 
+/*
+ * r8j lab, the blank side of the wake white. Same boot, same panel state, same
+ * wake (the table re-sent): the owner saw the flash "very rarely" when every
+ * blank also did a sleep-state readback that failed (-71), and on 7-8 of 10
+ * wakes without it (wake_check=0). The failing read kept the link up about
+ * 30 ms longer after sleep-in (blank 67-81 ms against 39-56 ms) before the
+ * D-PHY went off. sleep_hold_ms keeps the link up that long without a read;
+ * sleep_dm00 puts the panel on its own clock (RAMCTRL DM=00) before
+ * display-off, as video has already stopped and a DM=01 panel has no timing
+ * for its display-off and sleep-in sequence.
+ */
+static unsigned int sleep_hold_ms;
+module_param(sleep_hold_ms, uint, 0644);
+MODULE_PARM_DESC(sleep_hold_ms, "Fast blank: keep the link up until N ms after sleep-in (default 0; max 200)");
+
+static bool sleep_dm00;
+module_param(sleep_dm00, bool, 0644);
+MODULE_PARM_DESC(sleep_dm00, "Fast blank: RAMCTRL DM=00 (the panel's own clock) before display-off (default: off)");
+
 static unsigned int cold_timing;
 module_param(cold_timing, uint, 0644);
 MODULE_PARM_DESC(cold_timing, "Cold init reset delays: 0 Acer's (default, about 470 ms), 1 the datasheet's (about 130 ms)");
@@ -720,6 +739,13 @@ static int st7785m_fast_sleep(struct st7785m_panel *ctx)
 	int ret;
 
 	ctx->sleep_regs_valid = false;
+	if (READ_ONCE(sleep_dm00)) {
+		static const u8 ramctrl[] = { 0xb0, 0x00, ST7785M_RAMCTRL_STOCK };
+
+		ret = mipi_dsi_generic_write(ctx->dsi, ramctrl, sizeof(ramctrl));
+		if (ret < 0)
+			dev_warn(dev, "blank: RAMCTRL DM=00 failed: %d\n", ret);
+	}
 	ret = mipi_dsi_dcs_set_display_off(ctx->dsi);
 	if (ret < 0) {
 		/* As stock (03310d7ca): no sleep-in after a failed display-off. */
@@ -756,6 +782,7 @@ static int st7785m_fast_sleep(struct st7785m_panel *ctx)
 			ctx->sleep_regs_valid = false;
 		}
 	}
+	st7785m_wait_until(ctx->slpin_at, min(READ_ONCE(sleep_hold_ms), 200U) * USEC_PER_MSEC);
 	return 0;
 }
 
