@@ -51,6 +51,8 @@ struct st7785m_panel {
 	bool unchecked;
 	/* r8j lab: this fast wake re-sent the init table (wake_table). */
 	bool table_on_wake;
+	/* r8j lab: this fast wake reset the panel first (wake_reset). */
+	bool reset_on_wake;
 	/*
 	 * The first readback after a cold init or the LK handover: later
 	 * blanks must match it too, so a state lost while the panel was on
@@ -173,6 +175,24 @@ MODULE_PARM_DESC(sleep_hold_ms, "Fast blank: keep the link up until N ms after s
 static bool sleep_dm00;
 module_param(sleep_dm00, bool, 0644);
 MODULE_PARM_DESC(sleep_dm00, "Fast blank: RAMCTRL DM=00 (the panel's own clock) before display-off (default: off)");
+
+/*
+ * r8j lab: a hardware reset inside the fast wake. The owner's wake video
+ * (W1b, 2026-12-15 20:30) shows the white for one camera frame on every
+ * wake 22 min after the last cold init and on none of the wakes 1-4 s after
+ * one; the counts so far (2.3 rare right after a cold init, W1 7-8 of 10
+ * six minutes later) fit the same pattern, and the cold path never flashed.
+ * The panel is in sleep-in when the fast wake starts, so after reset it
+ * takes commands 5 ms later (datasheet), not the cold path's 470 ms. The
+ * reset brings back the power-on registers, so the table is always sent.
+ */
+static bool wake_reset;
+module_param(wake_reset, bool, 0644);
+MODULE_PARM_DESC(wake_reset, "Fast wake: reset the panel before sleep-out, then the full table (default: off)");
+
+static unsigned int wake_reset_ms = 5;
+module_param(wake_reset_ms, uint, 0644);
+MODULE_PARM_DESC(wake_reset_ms, "Fast wake with wake_reset: reset release to the first command, ms (default 5, datasheet minimum from sleep-in; max 200)");
 
 static unsigned int cold_timing;
 module_param(cold_timing, uint, 0644);
@@ -612,6 +632,24 @@ static int st7785m_fast_wake(struct st7785m_panel *ctx)
 
 	ctx->gap_us = st7785m_wait_until(ctx->slpin_at, ST7785M_SLPIN_TO_SLPOUT_US);
 
+	ctx->reset_on_wake = READ_ONCE(wake_reset);
+	if (ctx->reset_on_wake) {
+		/* The active-low descriptor: 1 asserts RESX, 0 releases it. */
+		struct gpio_desc *reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
+
+		if (IS_ERR(reset))
+			return PTR_ERR(reset);
+		ret = gpiod_set_value_cansleep(reset, 1);
+		if (!ret) {
+			usleep_range(1000, 1500);
+			ret = gpiod_set_value_cansleep(reset, 0);
+		}
+		devm_gpiod_put(dev, reset);
+		if (ret)
+			return ret;
+		msleep(clamp(READ_ONCE(wake_reset_ms), 5U, 200U));
+	}
+
 	ret = mipi_dsi_generic_write(ctx->dsi, ramctrl, sizeof(ramctrl));
 	if (ret < 0)
 		return ret;
@@ -622,7 +660,7 @@ static int st7785m_fast_wake(struct st7785m_panel *ctx)
 	ctx->slpout_us = st7785m_wait_until(slpout_at,
 					    clamp(READ_ONCE(dispon_ms), 5U, 500U) * USEC_PER_MSEC);
 
-	ctx->table_on_wake = READ_ONCE(wake_table);
+	ctx->table_on_wake = READ_ONCE(wake_table) || ctx->reset_on_wake;
 	if (ctx->table_on_wake) {
 		/* r8j lab: the cold init's table, ending with display-on (and RAMWR). */
 		ret = ctx->low_id ?
@@ -702,7 +740,10 @@ static int st7785m_do_prepare(struct drm_panel *panel)
 	if (READ_ONCE(fast_wake) && ctx->initialised) {
 		ret = st7785m_fast_wake(ctx);
 		if (!ret) {
-			ctx->wake_path = ctx->unchecked ?
+			ctx->wake_path = ctx->reset_on_wake ?
+				(ctx->unchecked ? "fast: reset + sleep-out + table, unchecked after a failed readback" :
+						  "fast: reset + sleep-out + table") :
+				ctx->unchecked ?
 				(ctx->table_on_wake ? "fast: sleep-out + table, unchecked after a failed readback" :
 						      "fast: sleep-out, unchecked after a failed readback") :
 				(ctx->table_on_wake ? "fast: sleep-out + table" : "fast: sleep-out");
@@ -765,6 +806,17 @@ static int st7785m_fast_sleep(struct st7785m_panel *ctx)
 	ctx->reads_failed = false;
 	if (READ_ONCE(wake_check)) {
 		ret = st7785m_read_state(ctx, ctx->sleep_regs, ARRAY_SIZE(ctx->sleep_regs));
+		/*
+		 * r8j: a read that "succeeds" with garbage (80 80 80 40, 04 04 04
+		 * 04 on r8j after a cold init) counts as failed: RDDPM right after
+		 * sleep-in is 08 (sleep in, normal mode, display off). Armed with
+		 * garbage, the next wake's checked read hung 2 s in the DSI.
+		 */
+		if (!ret && (ctx->sleep_regs[0] & st7785m_state_masks[0]) != 0x08) {
+			dev_warn(dev, "sleep-state readback %*ph is not a sleeping panel's\n",
+				 (int)sizeof(ctx->sleep_regs), ctx->sleep_regs);
+			ret = -EPROTO;
+		}
 		ctx->sleep_regs_valid = !ret;
 		if (ret) {
 			/* Not fatal: the next wake is a fast wake without readbacks (r8j). */
