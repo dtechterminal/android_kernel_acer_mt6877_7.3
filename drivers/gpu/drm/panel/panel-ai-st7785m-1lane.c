@@ -218,11 +218,14 @@ MODULE_PARM_DESC(handover_rgb,
  * the panel, already on DM=01, has no timing until video restarts) and the
  * picture moving about 4 panel columns (DM=01 places the columns from the RGB
  * timing, DM=00 scans GRAM from column 0).
+ * r8j default 1 (front porch): lab-r8j-3 sent it there 3 of 3 times on the
+ * adopted panel (6.7-7.7 ms, video kept running); a refused send falls back
+ * to 0. The column shift is not addressed (rgbctrl, J5, untested).
  */
-static unsigned int rgb_switch;
+static unsigned int rgb_switch = 1;
 module_param(rgb_switch, uint, 0644);
 MODULE_PARM_DESC(rgb_switch,
-		 "DM=01 switch: 0 command mode, video stops for it (default); 1 in the video's vertical front porch, video keeps running");
+		 "DM=01 switch: 0 command mode, video stops for it; 1 in the video's vertical front porch, video keeps running (default)");
 
 static unsigned int rgb_dark_ms;
 module_param(rgb_dark_ms, uint, 0644);
