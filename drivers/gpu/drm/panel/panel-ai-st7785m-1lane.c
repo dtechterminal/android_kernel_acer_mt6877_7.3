@@ -53,6 +53,8 @@ struct st7785m_panel {
 	bool table_on_wake;
 	/* r8j lab: this fast wake reset the panel first (wake_reset). */
 	bool reset_on_wake;
+	/* r8j wake-white lab: this fast wake left display-on to enable() (wake_dispon). */
+	bool dispon_deferred;
 	/*
 	 * The first readback after a cold init or the LK handover: later
 	 * blanks must match it too, so a state lost while the panel was on
@@ -240,6 +242,30 @@ module_param_string(rgbctrl, rgbctrl, sizeof(rgbctrl), 0644);
 MODULE_PARM_DESC(rgbctrl,
 		 "DM=01 switch: RGBCTRL (B1) bytes \"p1 p2 p3\" in hex sent before it (default empty: not sent; the panel keeps its reset value)");
 
+/*
+ * r8j wake-white lab (owner video 22:07: 13 of 14 fast wakes white for one
+ * camera frame, with wake_reset). The fast wake sends display-on in prepare,
+ * in command mode, before the video stream starts; the panel then shows its
+ * pixel memory from before the blank until video has rewritten it.
+ * wake_dispon=1 leaves display-on out of the fast wake and sends it from
+ * enable(), once video runs (the frames written since then are in GRAM),
+ * wake_dispon_ms after the DM=01 switch, in the video's front porch.
+ * wake_dm says how enable() sends the wake's DM=01 switch: 0 not at all (the
+ * panel stays on its own clock until the next blank; tearing), 1 with video
+ * stopped for it (r8j default), 2 in the front porch, video kept running.
+ */
+static unsigned int wake_dispon;
+module_param(wake_dispon, uint, 0644);
+MODULE_PARM_DESC(wake_dispon, "Fast wake display-on: 0 in prepare, before video (default); 1 in enable(), after video started (lab)");
+
+static unsigned int wake_dispon_ms = 17;
+module_param(wake_dispon_ms, uint, 0644);
+MODULE_PARM_DESC(wake_dispon_ms, "wake_dispon=1: video time before display-on, ms (default 17, one frame; max 200)");
+
+static unsigned int wake_dm = 1;
+module_param(wake_dm, uint, 0644);
+MODULE_PARM_DESC(wake_dm, "Wake DM=01 switch in enable(): 0 none (stays DM=00), 1 video stopped for it (default), 2 in the front porch (lab)");
+
 /* The one panel on the M3, for the rgb_timing knob. */
 static struct st7785m_panel *st7785m_one;
 static int st7785m_switch_rgb(struct st7785m_panel *ctx, const char *why);
@@ -399,15 +425,18 @@ static struct st7785m_panel *to_st7785m(struct drm_panel *panel)
 	return container_of(panel, struct st7785m_panel, panel);
 }
 
-static int st7785m_write_table(struct mipi_dsi_device *dsi,
-			       const struct st7785m_command *commands,
-			       size_t count)
+static int st7785m_write_table_but(struct mipi_dsi_device *dsi,
+				   const struct st7785m_command *commands,
+				   size_t count, bool skip_dispon)
 {
 	size_t i;
 	ssize_t ret;
 
 	for (i = 0; i < count; i++) {
 		const struct st7785m_command *cmd = &commands[i];
+
+		if (skip_dispon && !cmd->generic && cmd->data[0] == MIPI_DCS_SET_DISPLAY_ON)
+			continue;
 
 		if (cmd->generic)
 			ret = mipi_dsi_generic_write(dsi, cmd->data, cmd->len);
@@ -418,6 +447,13 @@ static int st7785m_write_table(struct mipi_dsi_device *dsi,
 	}
 
 	return 0;
+}
+
+static int st7785m_write_table(struct mipi_dsi_device *dsi,
+			       const struct st7785m_command *commands,
+			       size_t count)
+{
+	return st7785m_write_table_but(dsi, commands, count, false);
 }
 
 static bool st7785m_uses_low_id(struct st7785m_panel *ctx)
@@ -666,17 +702,22 @@ static int st7785m_fast_wake(struct st7785m_panel *ctx)
 					    clamp(READ_ONCE(dispon_ms), 5U, 500U) * USEC_PER_MSEC);
 
 	ctx->table_on_wake = READ_ONCE(wake_table) || ctx->reset_on_wake;
+	ctx->dispon_deferred = READ_ONCE(wake_dispon) == 1;
 	if (ctx->table_on_wake) {
 		/* r8j lab: the cold init's table, ending with display-on (and RAMWR). */
 		ret = ctx->low_id ?
-		      st7785m_write_table(ctx->dsi, st7785m_low_id, ARRAY_SIZE(st7785m_low_id)) :
-		      st7785m_write_table(ctx->dsi, st7785m_high_id, ARRAY_SIZE(st7785m_high_id));
+		      st7785m_write_table_but(ctx->dsi, st7785m_low_id, ARRAY_SIZE(st7785m_low_id),
+					      ctx->dispon_deferred) :
+		      st7785m_write_table_but(ctx->dsi, st7785m_high_id, ARRAY_SIZE(st7785m_high_id),
+					      ctx->dispon_deferred);
 		if (ret < 0)
 			return ret;
 	} else {
-		ret = mipi_dsi_dcs_write_buffer(ctx->dsi, dispon, sizeof(dispon));
-		if (ret < 0)
-			return ret;
+		if (!ctx->dispon_deferred) {
+			ret = mipi_dsi_dcs_write_buffer(ctx->dsi, dispon, sizeof(dispon));
+			if (ret < 0)
+				return ret;
+		}
 		/* The high-ID table ends with RAMWR after display-on; the low one does not. */
 		if (!ctx->low_id) {
 			ret = mipi_dsi_dcs_write_buffer(ctx->dsi, ramwr, sizeof(ramwr));
@@ -691,7 +732,7 @@ static int st7785m_fast_wake(struct st7785m_panel *ctx)
 	 * fails the fast wake, so do_prepare() resets and runs the full init.
 	 * About 1 ms; the maximum return size is still 1 from the readback.
 	 */
-	if (check) {
+	if (check && !ctx->dispon_deferred) {
 		u8 pm;
 
 		ret = mipi_dsi_dcs_read(ctx->dsi, MIPI_DCS_GET_POWER_MODE, &pm, 1);
@@ -720,6 +761,7 @@ static int st7785m_do_prepare(struct drm_panel *panel)
 
 	ctx->fast_err = 0;
 	ctx->dispon_pm = 0;
+	ctx->dispon_deferred = false;
 	ctx->wake_caller = pm_suspend_target_state != PM_SUSPEND_ON ? "system resume" : "modeset";
 	ctx->check_us = 0;
 	ctx->gap_us = 0;
@@ -762,6 +804,7 @@ static int st7785m_do_prepare(struct drm_panel *panel)
 	ctx->sleep_regs_valid = false;
 	ctx->reads_failed = false;
 	ctx->ref_regs_valid = false;
+	ctx->dispon_deferred = false;
 	ret = st7785m_cold_init(ctx);
 	if (!ret)
 		ctx->initialised = true;
@@ -936,13 +979,19 @@ static int st7785m_disable(struct drm_panel *panel)
 	return 0;
 }
 
+static ssize_t st7785m_write_in_video_type(struct st7785m_panel *ctx, u8 type, const u8 *buf,
+					   size_t len, bool vfp, bool *in_vfp);
+
 static int st7785m_enable(struct drm_panel *panel)
 {
 	static const u8 ramctrl[] = { 0xb0, 0x00, ST7785M_RAMCTRL_RGB };
+	static const u8 dispon[] = { MIPI_DCS_SET_DISPLAY_ON, 0x00 };
 	struct st7785m_panel *ctx = to_st7785m(panel);
 	unsigned int delay = min(READ_ONCE(enable_delay_ms), 500U), settle;
+	unsigned int dm = READ_ONCE(wake_dm), late_ms = 0;
+	bool dm_vfp = false, on_vfp = false, late = false;
+	ssize_t ret = 0, on_ret = 0;
 	ktime_t start = ktime_get();
-	ssize_t ret;
 
 	if (!panel->prepared) {
 		dev_err(panel->dev, "st7785m: enable: -EIO (not prepared)\n");
@@ -978,22 +1027,52 @@ static int st7785m_enable(struct drm_panel *panel)
 			 READ_ONCE(handover_rgb) ? "" : " (handover_rgb off: until the first blank)");
 		return 0;
 	}
-	ret = mipi_dsi_generic_write(ctx->dsi, ramctrl, sizeof(ramctrl));
+	/* r8j wake-white lab: wake_dm 0 keeps DM=00, 2 sends the switch in the front porch. */
+	if (dm == 0 && ctx->wake_path && !strncmp(ctx->wake_path, "fast", 4)) {
+		mutex_lock(&ctx->dm_lock);
+		ctx->dm00 = true;
+		mutex_unlock(&ctx->dm_lock);
+	} else if (dm == 2) {
+		ret = st7785m_write_in_video_type(ctx, MIPI_DSI_GENERIC_LONG_WRITE, ramctrl,
+						  sizeof(ramctrl), true, &dm_vfp);
+	} else {
+		dm = 1;
+		ret = mipi_dsi_generic_write(ctx->dsi, ramctrl, sizeof(ramctrl));
+	}
 	if (ret < 0)
 		dev_warn(panel->dev, "RAMCTRL DM=01 failed: %zd; panel scans on its own clock\n",
 			 ret);
 	settle = min(READ_ONCE(enable_settle_ms), 500U);
 	if (settle)
 		msleep(settle);
+	/*
+	 * r8j wake-white lab (wake_dispon=1): display-on once video has run for
+	 * wake_dispon_ms, in the front porch so the stream is not interrupted.
+	 */
+	if (ctx->dispon_deferred) {
+		late = true;
+		late_ms = min(READ_ONCE(wake_dispon_ms), 200U);
+		if (late_ms)
+			msleep(late_ms);
+		on_ret = st7785m_write_in_video_type(ctx, MIPI_DSI_DCS_SHORT_WRITE_PARAM, dispon,
+						     sizeof(dispon), true, &on_vfp);
+		ctx->dispon_deferred = false;
+		if (on_ret < 0)
+			dev_warn(panel->dev, "late display-on failed: %zd\n", on_ret);
+	}
 	/* r7o: the one panel timing line per wake. */
 	dev_info(panel->dev,
-		 "st7785m: wake (%s, %s): prepare %lld ms [readback %lld us, sleep-in gap %lld ms, sleep-out wait %lld ms (display-on at %u)%s, RDDPM after display-on %02x], enable %lld ms (RAMCTRL b0 %02x: %zd)\n",
+		 "st7785m: wake (%s, %s): prepare %lld ms [readback %lld us, sleep-in gap %lld ms, sleep-out wait %lld ms (%s %u)%s, RDDPM after display-on %02x], enable %lld ms (RAMCTRL b0 %02x %s: %zd%s%s)\n",
 		 ctx->wake_path, ctx->wake_caller ?: "first", ctx->prepare_us / USEC_PER_MSEC, ctx->check_us,
 		 ctx->gap_us / USEC_PER_MSEC, ctx->slpout_us / USEC_PER_MSEC,
-		 clamp(READ_ONCE(dispon_ms), 5U, 500U),
+		 late ? "table at" : "display-on at", clamp(READ_ONCE(dispon_ms), 5U, 500U),
 		 ctx->fast_err ? ", fast wake failed" : "", ctx->dispon_pm,
 		 st7785m_us_since(start) / USEC_PER_MSEC, ST7785M_RAMCTRL_RGB,
-		 ret < 0 ? ret : 0);
+		 dm == 0 ? "not sent, DM=00 kept" : dm_vfp ? "front porch" : "video stopped",
+		 ret < 0 ? ret : 0,
+		 !late ? "" : on_ret < 0 ? "; display-on in enable FAILED" :
+		 on_vfp ? "; display-on in enable, front porch" : "; display-on in enable, video stopped",
+		 late ? (late_ms ? ", after video ran" : ", at once") : "");
 	return 0;
 }
 
@@ -1002,16 +1081,18 @@ static int st7785m_enable(struct drm_panel *panel)
  * the video's vertical front porch; if the host refuses that, it goes the
  * usual way (video stops for the command).
  */
-static ssize_t st7785m_write_in_video(struct st7785m_panel *ctx, const u8 *buf, size_t len,
-				      bool vfp, bool *in_vfp)
+static ssize_t st7785m_write_in_video_type(struct st7785m_panel *ctx, u8 type, const u8 *buf,
+					   size_t len, bool vfp, bool *in_vfp)
 {
 	struct mipi_dsi_msg msg = {
 		.channel = ctx->dsi->channel,
-		.type = len > 2 ? MIPI_DSI_GENERIC_LONG_WRITE : MIPI_DSI_GENERIC_SHORT_WRITE_2_PARAM,
+		.type = type,
 		.flags = MIPI_DSI_MSG_DTT_VFP,
 		.tx_buf = buf,
 		.tx_len = len,
 	};
+	bool dcs = type == MIPI_DSI_DCS_SHORT_WRITE || type == MIPI_DSI_DCS_SHORT_WRITE_PARAM ||
+		   type == MIPI_DSI_DCS_LONG_WRITE;
 	ssize_t ret;
 
 	*in_vfp = false;
@@ -1024,7 +1105,16 @@ static ssize_t st7785m_write_in_video(struct st7785m_panel *ctx, const u8 *buf, 
 		dev_warn(&ctx->dsi->dev, "st7785m: front-porch write failed: %zd; sending it with video stopped\n",
 			 ret);
 	}
-	return mipi_dsi_generic_write(ctx->dsi, buf, len);
+	return dcs ? mipi_dsi_dcs_write_buffer(ctx->dsi, buf, len) :
+		     mipi_dsi_generic_write(ctx->dsi, buf, len);
+}
+
+static ssize_t st7785m_write_in_video(struct st7785m_panel *ctx, const u8 *buf, size_t len,
+				      bool vfp, bool *in_vfp)
+{
+	return st7785m_write_in_video_type(ctx, len > 2 ? MIPI_DSI_GENERIC_LONG_WRITE :
+					   MIPI_DSI_GENERIC_SHORT_WRITE_2_PARAM,
+					   buf, len, vfp, in_vfp);
 }
 
 /* r8j lab (rgb_dim_ms): step the backlight from one level to another. */
