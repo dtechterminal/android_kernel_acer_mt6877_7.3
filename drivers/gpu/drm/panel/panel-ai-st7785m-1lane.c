@@ -9,12 +9,14 @@
 #include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
 #include <linux/delay.h>
+#include <linux/dtt_boot_progress.h>
 #include <linux/gpio/consumer.h>
 #include <linux/iio/consumer.h>
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/property.h>
 #include <linux/suspend.h>
@@ -37,6 +39,18 @@ struct st7785m_panel {
 	u8 sleep_regs[4];
 	bool sleep_regs_valid;
 	/*
+	 * r8j: the last sleep readback failed on the DSI read itself (no valid
+	 * response), not on a state mismatch. Seen after every kernel cold init
+	 * on r8i (rx type 0x10, -EPROTO), which left every later wake on the
+	 * 650 ms cold path until a reboot. The next wake is a fast wake without
+	 * the readbacks, as wake_check=0 does.
+	 */
+	bool reads_failed;
+	/* This wake skipped the readbacks for that reason. */
+	bool unchecked;
+	/* r8j lab: this fast wake re-sent the init table (wake_table). */
+	bool table_on_wake;
+	/*
 	 * The first readback after a cold init or the LK handover: later
 	 * blanks must match it too, so a state lost while the panel was on
 	 * (ESD, a reset) is not taken as the new reference.
@@ -52,6 +66,16 @@ struct st7785m_panel {
 	u8 dispon_pm;
 	int fast_err;
 	s64 prepare_us, check_us, gap_us, slpout_us;
+	/*
+	 * r8j: the panel adopted from LK still runs LK's RAMCTRL DM=00 (it scans
+	 * GRAM on its own oscillator, about 39 Hz with C6 7f, so motion is not
+	 * locked to the host's 60 Hz). Cleared by the switch to DM=01 at the
+	 * shell's handover (or rgb_timing), or by the first blank. dm_lock
+	 * serialises that switch against enable() and the blank.
+	 */
+	bool dm00;
+	struct mutex dm_lock;
+	struct notifier_block handover_nb;
 #if IS_ENABLED(CONFIG_DRM_PANEL_AI_ST7785M_M3_LAB)
 	struct mutex lab_lock;
 	char lab_last[160];
@@ -84,12 +108,87 @@ MODULE_PARM_DESC(wake_check,
 
 static unsigned int slpout_ms = 120;
 module_param(slpout_ms, uint, 0644);
-MODULE_PARM_DESC(slpout_ms, "Fast wake: sleep-out to display-on, ms (default 120, max 500)");
+MODULE_PARM_DESC(slpout_ms, "Fast wake: sleep-out to the end of prepare, ms (default 120, max 500)");
+
+/*
+ * r8j wake-white lab knobs; the defaults keep the r8i timing. dispon_ms is
+ * sleep-out to display-on (datasheet minimum 5 ms before the next command);
+ * slpout_ms stays the earliest end of prepare after sleep-out, so a short
+ * dispon_ms turns the display on early without lighting the panel earlier.
+ * enable_settle_ms waits after enable()'s RAMCTRL DM=01, before the commit
+ * (and the backlight after it) goes on.
+ */
+static unsigned int dispon_ms = 120;
+module_param(dispon_ms, uint, 0644);
+MODULE_PARM_DESC(dispon_ms, "Fast wake: sleep-out to display-on, ms (default 120, min 5, max 500)");
+
+static unsigned int enable_settle_ms;
+module_param(enable_settle_ms, uint, 0644);
+MODULE_PARM_DESC(enable_settle_ms, "Wait after enable()'s RAMCTRL DM=01, ms (default 0, max 500)");
+
+/*
+ * r8j wake-white: on r8i the owner sees the white flash only after a fast
+ * wake, never after the cold init (reset, sleep-out, the full table), with
+ * about the same time from sleep-out and display-on to the backlight. Two
+ * more lab knobs, off by default, test what the cold path does differently:
+ * wake_table re-sends the init table after the fast wake's sleep-out (in
+ * place of its display-on and RAMWR; the table ends with both), and
+ * cold_timing=1 runs the cold init with the datasheet's reset timing (10 ms
+ * low, 120 ms before sleep-out) instead of Acer's 470 ms of reset delays.
+ */
+static bool wake_table;
+module_param(wake_table, bool, 0644);
+MODULE_PARM_DESC(wake_table, "Fast wake: re-send the init table after sleep-out (default: off)");
+
+static unsigned int cold_timing;
+module_param(cold_timing, uint, 0644);
+MODULE_PARM_DESC(cold_timing, "Cold init reset delays: 0 Acer's (default, about 470 ms), 1 the datasheet's (about 130 ms)");
 
 static unsigned int enable_delay_ms;
 module_param(enable_delay_ms, uint, 0644);
 MODULE_PARM_DESC(enable_delay_ms,
 		 "Delay at the start of enable(), ms (stock 100; default 0, max 500)");
+
+static bool handover_rgb = true;
+module_param(handover_rgb, bool, 0644);
+MODULE_PARM_DESC(handover_rgb,
+		 "Switch the panel adopted from LK to DM=01 (host-timed scan) at the shell's handover (default: on); off: at its first blank, as r8i");
+
+/* The one panel on the M3, for the rgb_timing knob. */
+static struct st7785m_panel *st7785m_one;
+static int st7785m_switch_rgb(struct st7785m_panel *ctx, const char *why);
+
+static int rgb_timing_set(const char *val, const struct kernel_param *kp)
+{
+	bool on;
+	int ret = kstrtobool(val, &on);
+
+	if (ret)
+		return ret;
+	if (!on)
+		return -EINVAL;
+	if (!READ_ONCE(st7785m_one))
+		return -ENODEV;
+	return st7785m_switch_rgb(st7785m_one, "rgb_timing");
+}
+
+static int rgb_timing_get(char *buf, const struct kernel_param *kp)
+{
+	struct st7785m_panel *ctx = READ_ONCE(st7785m_one);
+
+	if (!ctx)
+		return sysfs_emit(buf, "no panel\n");
+	return sysfs_emit(buf, "%s\n", READ_ONCE(ctx->dm00) ?
+			  "DM=00 (adopted from LK, own oscillator)" : "DM=01 (host-timed)");
+}
+
+static const struct kernel_param_ops rgb_timing_ops = {
+	.set = rgb_timing_set,
+	.get = rgb_timing_get,
+};
+module_param_cb(rgb_timing, &rgb_timing_ops, NULL, 0644);
+MODULE_PARM_DESC(rgb_timing,
+		 "Read: the adopted panel's scan mode. Write 1: switch it to DM=01 now (lab)");
 
 /* Datasheet: sleep-in to the next sleep-out. */
 #define ST7785M_SLPIN_TO_SLPOUT_US	120000
@@ -338,29 +437,63 @@ static int st7785m_cold_init(struct st7785m_panel *ctx)
 	reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
 	if (IS_ERR(reset))
 		return dev_err_probe(dev, PTR_ERR(reset), "reset unavailable\n");
-	usleep_range(10000, 11000);
-	ret = gpiod_set_value_cansleep(reset, 0);
-	if (ret)
-		goto reset_on_gpio_error;
-	msleep(120);
-	ret = gpiod_set_value_cansleep(reset, 1);
-	if (ret)
-		goto reset_on_gpio_error;
-	msleep(100);
-	ret = gpiod_set_value_cansleep(reset, 0);
-	if (ret)
-		goto reset_on_gpio_error;
-	msleep(120);
-	devm_gpiod_put(dev, reset);
-	msleep(120);
+	if (READ_ONCE(cold_timing) == 1) {
+		/*
+		 * r8j lab: the datasheet's timing. RESX low at least 10 us, then
+		 * 5 ms before any command and 120 ms before sleep-out.
+		 */
+		ret = gpiod_set_value_cansleep(reset, 1);
+		if (ret)
+			goto reset_on_gpio_error;
+		usleep_range(10000, 11000);
+		ret = gpiod_set_value_cansleep(reset, 0);
+		if (ret)
+			goto reset_on_gpio_error;
+		devm_gpiod_put(dev, reset);
+		msleep(120);
+	} else {
+		usleep_range(10000, 11000);
+		ret = gpiod_set_value_cansleep(reset, 0);
+		if (ret)
+			goto reset_on_gpio_error;
+		msleep(120);
+		ret = gpiod_set_value_cansleep(reset, 1);
+		if (ret)
+			goto reset_on_gpio_error;
+		msleep(100);
+		ret = gpiod_set_value_cansleep(reset, 0);
+		if (ret)
+			goto reset_on_gpio_error;
+		msleep(120);
+		devm_gpiod_put(dev, reset);
+		msleep(120);
+	}
 
 	ret = mipi_dsi_dcs_write_buffer(ctx->dsi, wake, sizeof(wake));
 	if (ret >= 0) {
 		msleep(120);
 		ret = st7785m_write_table(ctx->dsi, commands, count);
 	}
-	if (!ret)
+	if (!ret) {
+		/*
+		 * r8j: read RDDPM after the table's display-on, as the fast wake
+		 * does; logged, not fatal. It shows whether reads fail at once
+		 * after a cold init or only at the next sleep-in.
+		 */
+		if (READ_ONCE(wake_check)) {
+			u8 pm = 0;
+			ssize_t rd = mipi_dsi_set_maximum_return_packet_size(ctx->dsi, 1);
+
+			if (rd >= 0)
+				rd = mipi_dsi_dcs_read(ctx->dsi, MIPI_DCS_GET_POWER_MODE, &pm, 1);
+			if (rd == 1)
+				ctx->dispon_pm = pm;
+			else
+				dev_warn(dev, "cold init: RDDPM read after display-on failed: %zd\n",
+					 rd < 0 ? rd : -EPROTO);
+		}
 		return 0;
+	}
 
 	reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(reset))
@@ -395,9 +528,12 @@ static int st7785m_fast_wake(struct st7785m_panel *ctx)
 	u8 now[ARRAY_SIZE(st7785m_state_regs)];
 	unsigned int check = READ_ONCE(wake_check);
 	size_t n = check > 1 ? ARRAY_SIZE(now) : 1;
-	ktime_t start = ktime_get();
+	ktime_t start = ktime_get(), slpout_at;
 	ssize_t ret;
 
+	ctx->unchecked = check && !ctx->sleep_regs_valid && ctx->reads_failed;
+	if (ctx->unchecked)
+		check = 0;
 	if (check) {
 		if (!ctx->sleep_regs_valid)
 			return -ENODATA;
@@ -420,17 +556,28 @@ static int st7785m_fast_wake(struct st7785m_panel *ctx)
 	ret = mipi_dsi_dcs_write_buffer(ctx->dsi, slpout, sizeof(slpout));
 	if (ret < 0)
 		return ret;
-	ctx->slpout_us = st7785m_wait_until(ktime_get(),
-					    min(READ_ONCE(slpout_ms), 500U) * USEC_PER_MSEC);
+	slpout_at = ktime_get();
+	ctx->slpout_us = st7785m_wait_until(slpout_at,
+					    clamp(READ_ONCE(dispon_ms), 5U, 500U) * USEC_PER_MSEC);
 
-	ret = mipi_dsi_dcs_write_buffer(ctx->dsi, dispon, sizeof(dispon));
-	if (ret < 0)
-		return ret;
-	/* The high-ID table ends with RAMWR after display-on; the low one does not. */
-	if (!ctx->low_id) {
-		ret = mipi_dsi_dcs_write_buffer(ctx->dsi, ramwr, sizeof(ramwr));
+	ctx->table_on_wake = READ_ONCE(wake_table);
+	if (ctx->table_on_wake) {
+		/* r8j lab: the cold init's table, ending with display-on (and RAMWR). */
+		ret = ctx->low_id ?
+		      st7785m_write_table(ctx->dsi, st7785m_low_id, ARRAY_SIZE(st7785m_low_id)) :
+		      st7785m_write_table(ctx->dsi, st7785m_high_id, ARRAY_SIZE(st7785m_high_id));
 		if (ret < 0)
 			return ret;
+	} else {
+		ret = mipi_dsi_dcs_write_buffer(ctx->dsi, dispon, sizeof(dispon));
+		if (ret < 0)
+			return ret;
+		/* The high-ID table ends with RAMWR after display-on; the low one does not. */
+		if (!ctx->low_id) {
+			ret = mipi_dsi_dcs_write_buffer(ctx->dsi, ramwr, sizeof(ramwr));
+			if (ret < 0)
+				return ret;
+		}
 	}
 	/*
 	 * r8e wake-white: check that display-on took. RDDPM must show booster
@@ -454,6 +601,9 @@ static int st7785m_fast_wake(struct st7785m_panel *ctx)
 			return -EIO;
 		}
 	}
+	/* r8j: prepare ends no earlier than slpout_ms after sleep-out (r8i timing). */
+	ctx->slpout_us += st7785m_wait_until(slpout_at,
+					     min(READ_ONCE(slpout_ms), 500U) * USEC_PER_MSEC);
 	return 0;
 }
 
@@ -490,7 +640,10 @@ static int st7785m_do_prepare(struct drm_panel *panel)
 	if (READ_ONCE(fast_wake) && ctx->initialised) {
 		ret = st7785m_fast_wake(ctx);
 		if (!ret) {
-			ctx->wake_path = "fast: sleep-out";
+			ctx->wake_path = ctx->unchecked ?
+				(ctx->table_on_wake ? "fast: sleep-out + table, unchecked after a failed readback" :
+						      "fast: sleep-out, unchecked after a failed readback") :
+				(ctx->table_on_wake ? "fast: sleep-out + table" : "fast: sleep-out");
 			return 0;
 		}
 		ctx->fast_err = ret;
@@ -499,11 +652,16 @@ static int st7785m_do_prepare(struct drm_panel *panel)
 
 	ctx->initialised = false;
 	ctx->sleep_regs_valid = false;
+	ctx->reads_failed = false;
 	ctx->ref_regs_valid = false;
 	ret = st7785m_cold_init(ctx);
 	if (!ret)
 		ctx->initialised = true;
-	ctx->wake_path = ctx->fast_err ? "cold after fast-wake error" : "cold: reset and full init";
+	if (READ_ONCE(cold_timing) == 1)
+		ctx->wake_path = ctx->fast_err ? "cold after fast-wake error, datasheet reset" :
+						 "cold: reset and full init, datasheet reset";
+	else
+		ctx->wake_path = ctx->fast_err ? "cold after fast-wake error" : "cold: reset and full init";
 	return ret;
 }
 
@@ -535,12 +693,14 @@ static int st7785m_fast_sleep(struct st7785m_panel *ctx)
 	ctx->slpin_at = ktime_get();
 	usleep_range(ST7785M_SLPIN_SETTLE_US, ST7785M_SLPIN_SETTLE_US + 500);
 
+	ctx->reads_failed = false;
 	if (READ_ONCE(wake_check)) {
 		ret = st7785m_read_state(ctx, ctx->sleep_regs, ARRAY_SIZE(ctx->sleep_regs));
 		ctx->sleep_regs_valid = !ret;
 		if (ret) {
-			/* Not fatal: the next wake runs the cold init (or set wake_check=0). */
-			dev_warn(dev, "sleep-state readback failed: %d\n", ret);
+			/* Not fatal: the next wake is a fast wake without readbacks (r8j). */
+			ctx->reads_failed = true;
+			dev_warn(dev, "sleep-state readback failed: %d; next wake unchecked\n", ret);
 		} else if (!ctx->ref_regs_valid) {
 			memcpy(ctx->ref_regs, ctx->sleep_regs, sizeof(ctx->ref_regs));
 			ctx->ref_regs_valid = true;
@@ -623,7 +783,13 @@ static int st7785m_unprepare(struct drm_panel *panel)
 {
 	struct st7785m_panel *ctx = to_st7785m(panel);
 	ktime_t start = ktime_get();
-	int ret = st7785m_do_unprepare(panel);
+	int ret;
+
+	/* r8j: no DM=01 switch may race the sleep-in; the next wake sets DM=01. */
+	mutex_lock(&ctx->dm_lock);
+	ctx->dm00 = false;
+	ret = st7785m_do_unprepare(panel);
+	mutex_unlock(&ctx->dm_lock);
 
 	if (ctx->initialised)
 		dev_info(panel->dev,
@@ -647,7 +813,7 @@ static int st7785m_enable(struct drm_panel *panel)
 {
 	static const u8 ramctrl[] = { 0xb0, 0x00, ST7785M_RAMCTRL_RGB };
 	struct st7785m_panel *ctx = to_st7785m(panel);
-	unsigned int delay = min(READ_ONCE(enable_delay_ms), 500U);
+	unsigned int delay = min(READ_ONCE(enable_delay_ms), 500U), settle;
 	ktime_t start = ktime_get();
 	ssize_t ret;
 
@@ -678,22 +844,69 @@ static int st7785m_enable(struct drm_panel *panel)
 	 * first blank; the next wake's enable switches it with the backlight off.
 	 */
 	if (ctx->wake_path && !strcmp(ctx->wake_path, "adopt LK panel")) {
-		dev_info(panel->dev, "st7785m: enable: kept LK's RAMCTRL (DM=00) on the adopted panel\n");
+		mutex_lock(&ctx->dm_lock);
+		ctx->dm00 = true;
+		mutex_unlock(&ctx->dm_lock);
+		dev_info(panel->dev, "st7785m: enable: kept LK's RAMCTRL (DM=00) on the adopted panel until the shell's handover%s\n",
+			 READ_ONCE(handover_rgb) ? "" : " (handover_rgb off: until the first blank)");
 		return 0;
 	}
 	ret = mipi_dsi_generic_write(ctx->dsi, ramctrl, sizeof(ramctrl));
 	if (ret < 0)
 		dev_warn(panel->dev, "RAMCTRL DM=01 failed: %zd; panel scans on its own clock\n",
 			 ret);
+	settle = min(READ_ONCE(enable_settle_ms), 500U);
+	if (settle)
+		msleep(settle);
 	/* r7o: the one panel timing line per wake. */
 	dev_info(panel->dev,
-		 "st7785m: wake (%s, %s): prepare %lld ms [readback %lld us, sleep-in gap %lld ms, sleep-out wait %lld ms%s, RDDPM after display-on %02x], enable %lld ms (RAMCTRL b0 %02x: %zd)\n",
+		 "st7785m: wake (%s, %s): prepare %lld ms [readback %lld us, sleep-in gap %lld ms, sleep-out wait %lld ms (display-on at %u)%s, RDDPM after display-on %02x], enable %lld ms (RAMCTRL b0 %02x: %zd)\n",
 		 ctx->wake_path, ctx->wake_caller ?: "first", ctx->prepare_us / USEC_PER_MSEC, ctx->check_us,
 		 ctx->gap_us / USEC_PER_MSEC, ctx->slpout_us / USEC_PER_MSEC,
+		 clamp(READ_ONCE(dispon_ms), 5U, 500U),
 		 ctx->fast_err ? ", fast wake failed" : "", ctx->dispon_pm,
 		 st7785m_us_since(start) / USEC_PER_MSEC, ST7785M_RAMCTRL_RGB,
 		 ret < 0 ? ret : 0);
 	return 0;
+}
+
+/*
+ * r8j: switch the panel adopted from LK to DM=01 while video runs, as enable()
+ * does on every wake. mtk_dsi sends the command between two video frames; the
+ * panel's scan then follows the host frame by frame (60 Hz, no tearing).
+ */
+static int st7785m_switch_rgb(struct st7785m_panel *ctx, const char *why)
+{
+	static const u8 ramctrl[] = { 0xb0, 0x00, ST7785M_RAMCTRL_RGB };
+	ktime_t start = ktime_get();
+	ssize_t ret;
+
+	mutex_lock(&ctx->dm_lock);
+	if (!ctx->dm00) {
+		mutex_unlock(&ctx->dm_lock);
+		dev_info(&ctx->dsi->dev, "st7785m: %s: panel already on DM=01 (or blank)\n", why);
+		return 0;
+	}
+	ret = mipi_dsi_generic_write(ctx->dsi, ramctrl, sizeof(ramctrl));
+	if (ret >= 0)
+		ctx->dm00 = false;
+	mutex_unlock(&ctx->dm_lock);
+	if (ret < 0)
+		dev_warn(&ctx->dsi->dev, "st7785m: %s: RAMCTRL DM=01 failed: %zd; still DM=00 until the first blank\n",
+			 why, ret);
+	else
+		dev_info(&ctx->dsi->dev, "st7785m: %s: RAMCTRL DM=01 on the adopted panel (b0 %02x) in %lld us\n",
+			 why, ST7785M_RAMCTRL_RGB, st7785m_us_since(start));
+	return ret < 0 ? ret : 0;
+}
+
+static int st7785m_handover(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct st7785m_panel *ctx = container_of(nb, struct st7785m_panel, handover_nb);
+
+	if (READ_ONCE(handover_rgb))
+		st7785m_switch_rgb(ctx, "handover");
+	return NOTIFY_OK;
 }
 
 static int st7785m_get_modes(struct drm_panel *panel,
@@ -1062,6 +1275,9 @@ static int st7785m_probe(struct mipi_dsi_device *dsi)
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot deassert active-low reset\n");
 
+	ret = devm_mutex_init(dev, &ctx->dm_lock);
+	if (ret)
+		return ret;
 	ctx->panel.prepare_prev_first = true;
 	mipi_dsi_set_drvdata(dsi, ctx);
 	dsi->lanes = 1;
@@ -1081,9 +1297,14 @@ static int st7785m_probe(struct mipi_dsi_device *dsi)
 	drm_panel_add(&ctx->panel);
 
 	ret = mipi_dsi_attach(dsi);
-	if (ret)
+	if (ret) {
 		drm_panel_remove(&ctx->panel);
-	return ret;
+		return ret;
+	}
+	ctx->handover_nb.notifier_call = st7785m_handover;
+	dtt_boot_register_handover_notifier(&ctx->handover_nb);
+	WRITE_ONCE(st7785m_one, ctx);
+	return 0;
 }
 
 static void st7785m_remove(struct mipi_dsi_device *dsi)
@@ -1091,6 +1312,8 @@ static void st7785m_remove(struct mipi_dsi_device *dsi)
 	struct st7785m_panel *ctx = mipi_dsi_get_drvdata(dsi);
 	int ret;
 
+	WRITE_ONCE(st7785m_one, NULL);
+	dtt_boot_unregister_handover_notifier(&ctx->handover_nb);
 	if (dsi->attached) {
 		ret = mipi_dsi_detach(dsi);
 		if (ret)
