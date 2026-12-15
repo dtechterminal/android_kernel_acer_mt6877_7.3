@@ -250,7 +250,16 @@ MODULE_PARM_DESC(rgbctrl,
  * wake_dispon_ms after the DM=01 switch, in the video's front porch.
  * wake_dm says how enable() sends the wake's DM=01 switch: 0 not at all (the
  * panel stays on its own clock until the next blank; tearing), 1 with video
- * stopped for it (r8j default), 2 in the front porch, video kept running.
+ * stopped for it (r8i/r8j), 2 in the front porch, video kept running.
+ *
+ * r8j default wake_dm 2. Owner video 2026-12-15 22:36 (boot-r8j-panel-5,
+ * injected wakes, 7 each): white first frame on 6 of 6 with wake_dm 1, on 0
+ * of 7 with wake_dm 2; display-on after video (wake_dispon 1, DM=01 still
+ * with video stopped) left 7 of 7 white or washed. Stopping video for the
+ * switch leaves the panel, already on DM=01, without timing, and the
+ * normally-white TN shows white for longer than the 35 ms to the backlight.
+ * The front-porch send keeps the stream running; a refused send falls back
+ * to the stopped-video way.
  */
 static unsigned int wake_dispon;
 module_param(wake_dispon, uint, 0644);
@@ -260,9 +269,9 @@ static unsigned int wake_dispon_ms = 17;
 module_param(wake_dispon_ms, uint, 0644);
 MODULE_PARM_DESC(wake_dispon_ms, "wake_dispon=1: video time before display-on, ms (default 17, one frame; max 200)");
 
-static unsigned int wake_dm = 1;
+static unsigned int wake_dm = 2;
 module_param(wake_dm, uint, 0644);
-MODULE_PARM_DESC(wake_dm, "Wake DM=01 switch in enable(): 0 none (stays DM=00), 1 video stopped for it (default), 2 in the front porch (lab)");
+MODULE_PARM_DESC(wake_dm, "Wake DM=01 switch in enable(): 0 none (stays DM=00), 1 video stopped for it, 2 in the front porch, video kept running (default)");
 
 /* The one panel on the M3, for the rgb_timing knob. */
 static struct st7785m_panel *st7785m_one;
