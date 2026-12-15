@@ -39,6 +39,16 @@ struct st7785m_panel {
 	u8 sleep_regs[4];
 	bool sleep_regs_valid;
 	/*
+	 * r8j: the last sleep readback failed on the DSI read itself (no valid
+	 * response), not on a state mismatch. Seen after every kernel cold init
+	 * on r8i (rx type 0x10, -EPROTO), which left every later wake on the
+	 * 650 ms cold path until a reboot. The next wake is a fast wake without
+	 * the readbacks, as wake_check=0 does.
+	 */
+	bool reads_failed;
+	/* This wake skipped the readbacks for that reason. */
+	bool unchecked;
+	/*
 	 * The first readback after a cold init or the LK handover: later
 	 * blanks must match it too, so a state lost while the panel was on
 	 * (ESD, a reset) is not taken as the new reference.
@@ -412,8 +422,26 @@ static int st7785m_cold_init(struct st7785m_panel *ctx)
 		msleep(120);
 		ret = st7785m_write_table(ctx->dsi, commands, count);
 	}
-	if (!ret)
+	if (!ret) {
+		/*
+		 * r8j: read RDDPM after the table's display-on, as the fast wake
+		 * does; logged, not fatal. It shows whether reads fail at once
+		 * after a cold init or only at the next sleep-in.
+		 */
+		if (READ_ONCE(wake_check)) {
+			u8 pm = 0;
+			ssize_t rd = mipi_dsi_set_maximum_return_packet_size(ctx->dsi, 1);
+
+			if (rd >= 0)
+				rd = mipi_dsi_dcs_read(ctx->dsi, MIPI_DCS_GET_POWER_MODE, &pm, 1);
+			if (rd == 1)
+				ctx->dispon_pm = pm;
+			else
+				dev_warn(dev, "cold init: RDDPM read after display-on failed: %zd\n",
+					 rd < 0 ? rd : -EPROTO);
+		}
 		return 0;
+	}
 
 	reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(reset))
@@ -451,6 +479,9 @@ static int st7785m_fast_wake(struct st7785m_panel *ctx)
 	ktime_t start = ktime_get();
 	ssize_t ret;
 
+	ctx->unchecked = check && !ctx->sleep_regs_valid && ctx->reads_failed;
+	if (ctx->unchecked)
+		check = 0;
 	if (check) {
 		if (!ctx->sleep_regs_valid)
 			return -ENODATA;
@@ -543,7 +574,8 @@ static int st7785m_do_prepare(struct drm_panel *panel)
 	if (READ_ONCE(fast_wake) && ctx->initialised) {
 		ret = st7785m_fast_wake(ctx);
 		if (!ret) {
-			ctx->wake_path = "fast: sleep-out";
+			ctx->wake_path = ctx->unchecked ?
+				"fast: sleep-out, unchecked after a failed readback" : "fast: sleep-out";
 			return 0;
 		}
 		ctx->fast_err = ret;
@@ -552,6 +584,7 @@ static int st7785m_do_prepare(struct drm_panel *panel)
 
 	ctx->initialised = false;
 	ctx->sleep_regs_valid = false;
+	ctx->reads_failed = false;
 	ctx->ref_regs_valid = false;
 	ret = st7785m_cold_init(ctx);
 	if (!ret)
@@ -588,12 +621,14 @@ static int st7785m_fast_sleep(struct st7785m_panel *ctx)
 	ctx->slpin_at = ktime_get();
 	usleep_range(ST7785M_SLPIN_SETTLE_US, ST7785M_SLPIN_SETTLE_US + 500);
 
+	ctx->reads_failed = false;
 	if (READ_ONCE(wake_check)) {
 		ret = st7785m_read_state(ctx, ctx->sleep_regs, ARRAY_SIZE(ctx->sleep_regs));
 		ctx->sleep_regs_valid = !ret;
 		if (ret) {
-			/* Not fatal: the next wake runs the cold init (or set wake_check=0). */
-			dev_warn(dev, "sleep-state readback failed: %d\n", ret);
+			/* Not fatal: the next wake is a fast wake without readbacks (r8j). */
+			ctx->reads_failed = true;
+			dev_warn(dev, "sleep-state readback failed: %d; next wake unchecked\n", ret);
 		} else if (!ctx->ref_regs_valid) {
 			memcpy(ctx->ref_regs, ctx->sleep_regs, sizeof(ctx->ref_regs));
 			ctx->ref_regs_valid = true;
