@@ -1055,8 +1055,15 @@ static int st7785m_probe(struct mipi_dsi_device *dsi)
 	mipi_dsi_set_drvdata(dsi, ctx);
 	dsi->lanes = 1;
 	dsi->format = MIPI_DSI_FMT_RGB888;
-	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_LPM |
-			  MIPI_DSI_CLOCK_NON_CONTINUOUS;
+	/*
+	 * Sync-pulse video mode, as LK and the stock kernel drive this panel
+	 * (LK log: "DSI Mode: SYNC_PULSE_VDO_MODE"). The panel adopts LK's state
+	 * at boot (no reset, no init), so the kernel must send the same sync
+	 * packets or LK's last frame and the kernel's first frame can land on
+	 * different panel lines (dtt-os r8f-bootbar).
+	 */
+	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_SYNC_PULSE |
+			  MIPI_DSI_MODE_LPM | MIPI_DSI_CLOCK_NON_CONTINUOUS;
 	ret = st7785m_lab_init(ctx);
 	if (ret)
 		return ret;
