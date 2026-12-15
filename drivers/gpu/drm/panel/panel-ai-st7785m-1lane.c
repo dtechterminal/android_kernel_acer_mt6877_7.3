@@ -106,7 +106,23 @@ MODULE_PARM_DESC(wake_check,
 
 static unsigned int slpout_ms = 120;
 module_param(slpout_ms, uint, 0644);
-MODULE_PARM_DESC(slpout_ms, "Fast wake: sleep-out to display-on, ms (default 120, max 500)");
+MODULE_PARM_DESC(slpout_ms, "Fast wake: sleep-out to the end of prepare, ms (default 120, max 500)");
+
+/*
+ * r8j wake-white lab knobs; the defaults keep the r8i timing. dispon_ms is
+ * sleep-out to display-on (datasheet minimum 5 ms before the next command);
+ * slpout_ms stays the earliest end of prepare after sleep-out, so a short
+ * dispon_ms turns the display on early without lighting the panel earlier.
+ * enable_settle_ms waits after enable()'s RAMCTRL DM=01, before the commit
+ * (and the backlight after it) goes on.
+ */
+static unsigned int dispon_ms = 120;
+module_param(dispon_ms, uint, 0644);
+MODULE_PARM_DESC(dispon_ms, "Fast wake: sleep-out to display-on, ms (default 120, min 5, max 500)");
+
+static unsigned int enable_settle_ms;
+module_param(enable_settle_ms, uint, 0644);
+MODULE_PARM_DESC(enable_settle_ms, "Wait after enable()'s RAMCTRL DM=01, ms (default 0, max 500)");
 
 static unsigned int enable_delay_ms;
 module_param(enable_delay_ms, uint, 0644);
@@ -476,7 +492,7 @@ static int st7785m_fast_wake(struct st7785m_panel *ctx)
 	u8 now[ARRAY_SIZE(st7785m_state_regs)];
 	unsigned int check = READ_ONCE(wake_check);
 	size_t n = check > 1 ? ARRAY_SIZE(now) : 1;
-	ktime_t start = ktime_get();
+	ktime_t start = ktime_get(), slpout_at;
 	ssize_t ret;
 
 	ctx->unchecked = check && !ctx->sleep_regs_valid && ctx->reads_failed;
@@ -504,8 +520,9 @@ static int st7785m_fast_wake(struct st7785m_panel *ctx)
 	ret = mipi_dsi_dcs_write_buffer(ctx->dsi, slpout, sizeof(slpout));
 	if (ret < 0)
 		return ret;
-	ctx->slpout_us = st7785m_wait_until(ktime_get(),
-					    min(READ_ONCE(slpout_ms), 500U) * USEC_PER_MSEC);
+	slpout_at = ktime_get();
+	ctx->slpout_us = st7785m_wait_until(slpout_at,
+					    clamp(READ_ONCE(dispon_ms), 5U, 500U) * USEC_PER_MSEC);
 
 	ret = mipi_dsi_dcs_write_buffer(ctx->dsi, dispon, sizeof(dispon));
 	if (ret < 0)
@@ -538,6 +555,9 @@ static int st7785m_fast_wake(struct st7785m_panel *ctx)
 			return -EIO;
 		}
 	}
+	/* r8j: prepare ends no earlier than slpout_ms after sleep-out (r8i timing). */
+	ctx->slpout_us += st7785m_wait_until(slpout_at,
+					     min(READ_ONCE(slpout_ms), 500U) * USEC_PER_MSEC);
 	return 0;
 }
 
@@ -741,7 +761,7 @@ static int st7785m_enable(struct drm_panel *panel)
 {
 	static const u8 ramctrl[] = { 0xb0, 0x00, ST7785M_RAMCTRL_RGB };
 	struct st7785m_panel *ctx = to_st7785m(panel);
-	unsigned int delay = min(READ_ONCE(enable_delay_ms), 500U);
+	unsigned int delay = min(READ_ONCE(enable_delay_ms), 500U), settle;
 	ktime_t start = ktime_get();
 	ssize_t ret;
 
@@ -783,11 +803,15 @@ static int st7785m_enable(struct drm_panel *panel)
 	if (ret < 0)
 		dev_warn(panel->dev, "RAMCTRL DM=01 failed: %zd; panel scans on its own clock\n",
 			 ret);
+	settle = min(READ_ONCE(enable_settle_ms), 500U);
+	if (settle)
+		msleep(settle);
 	/* r7o: the one panel timing line per wake. */
 	dev_info(panel->dev,
-		 "st7785m: wake (%s, %s): prepare %lld ms [readback %lld us, sleep-in gap %lld ms, sleep-out wait %lld ms%s, RDDPM after display-on %02x], enable %lld ms (RAMCTRL b0 %02x: %zd)\n",
+		 "st7785m: wake (%s, %s): prepare %lld ms [readback %lld us, sleep-in gap %lld ms, sleep-out wait %lld ms (display-on at %u)%s, RDDPM after display-on %02x], enable %lld ms (RAMCTRL b0 %02x: %zd)\n",
 		 ctx->wake_path, ctx->wake_caller ?: "first", ctx->prepare_us / USEC_PER_MSEC, ctx->check_us,
 		 ctx->gap_us / USEC_PER_MSEC, ctx->slpout_us / USEC_PER_MSEC,
+		 clamp(READ_ONCE(dispon_ms), 5U, 500U),
 		 ctx->fast_err ? ", fast wake failed" : "", ctx->dispon_pm,
 		 st7785m_us_since(start) / USEC_PER_MSEC, ST7785M_RAMCTRL_RGB,
 		 ret < 0 ? ret : 0);
