@@ -732,34 +732,124 @@ static bool valid_country(const u8 *data, unsigned int size,
 
 #ifdef CONFIG_CFG80211_REQUIRE_SIGNED_REGDB
 #include <keys/asymmetric-type.h>
+#include <linux/cred.h>
+#include <linux/sched/task.h>
 
 static struct key *builtin_regdb_keys;
 
+/*
+ * DTT: with cfg80211=m, an Android init domain loads the module after the
+ * SELinux policy is in force. keyring_alloc(current_cred()) then labels the
+ * keyring with that domain, and x509_load_certificate_list() goes through
+ * key_create_or_update(), whose key_permission() asks SELinux for key { write }
+ * on it. The policy grants neither, so every compiled-in certificate fails
+ * with -EACCES, the keyring stays empty and no regulatory.db ever verifies.
+ *
+ * The certificates are compiled in and trusted by definition, so create the
+ * keyring and each key with the kernel's own credentials and link them with
+ * key_instantiate_and_link(), which does no userspace permission check. The
+ * kernel label also keeps the keyring searchable for the firmware-load worker
+ * and for NL80211_CMD_RELOAD_REGDB callers (AOSP: allow domain kernel:key
+ * search, as for .builtin_trusted_keys).
+ */
+static void __init regdb_load_cert_list(const u8 *p, unsigned long len,
+					const struct cred *cred)
+{
+	const u8 *end = p + len;
+
+	while (p < end) {
+		struct key_preparsed_payload prep = {};
+		struct key *key;
+		char *desc = NULL;
+		size_t plen;
+		int ret;
+
+		/* Each cert begins with an ASN.1 SEQUENCE tag and must be more
+		 * than 256 bytes in size (as x509_load_certificate_list()).
+		 */
+		if (end - p < 4 || (p[0] != 0x30 && p[1] != 0x82))
+			goto dodgy_cert;
+		plen = (p[2] << 8) | p[3];
+		plen += 4;
+		if (plen > end - p)
+			goto dodgy_cert;
+
+		/* key_alloc() wants the description up front. */
+		prep.data = p;
+		prep.datalen = plen;
+		prep.quotalen = key_type_asymmetric.def_datalen;
+		prep.expiry = TIME64_MAX;
+		ret = key_type_asymmetric.preparse(&prep);
+		if (!ret && prep.description)
+			desc = kstrdup(prep.description, GFP_KERNEL);
+		key_type_asymmetric.free_preparse(&prep);
+		if (!desc) {
+			pr_err("Problem parsing regdb X.509 certificate (%d)\n",
+			       ret ?: -ENOMEM);
+			goto next;
+		}
+
+		key = key_alloc(&key_type_asymmetric, desc, GLOBAL_ROOT_UID,
+				GLOBAL_ROOT_GID, cred,
+				(KEY_POS_ALL & ~KEY_POS_SETATTR) |
+				KEY_USR_VIEW | KEY_USR_READ,
+				KEY_ALLOC_NOT_IN_QUOTA | KEY_ALLOC_BUILT_IN,
+				NULL);
+		kfree(desc);
+		if (IS_ERR(key)) {
+			pr_err("Problem allocating regdb X.509 key (%ld)\n",
+			       PTR_ERR(key));
+			goto next;
+		}
+		ret = key_instantiate_and_link(key, p, plen,
+					       builtin_regdb_keys, NULL);
+		if (ret)
+			pr_err("Problem loading regdb X.509 certificate (%d)\n",
+			       ret);
+		else
+			pr_notice("Loaded regdb X.509 cert '%s'\n",
+				  key->description);
+		key_put(key);
+next:
+		p += plen;
+	}
+	return;
+
+dodgy_cert:
+	pr_err("Problem parsing in-kernel regdb X.509 certificate list\n");
+}
+
 static int __init load_builtin_regdb_keys(void)
 {
+	struct cred *kcred = prepare_kernel_cred(&init_task);
+
+	if (!kcred)
+		return -ENOMEM;
+
 	builtin_regdb_keys =
 		keyring_alloc(".builtin_regdb_keys",
-			      KUIDT_INIT(0), KGIDT_INIT(0), current_cred(),
+			      KUIDT_INIT(0), KGIDT_INIT(0), kcred,
 			      ((KEY_POS_ALL & ~KEY_POS_SETATTR) |
 			      KEY_USR_VIEW | KEY_USR_READ | KEY_USR_SEARCH),
 			      KEY_ALLOC_NOT_IN_QUOTA, NULL, NULL);
-	if (IS_ERR(builtin_regdb_keys))
+	if (IS_ERR(builtin_regdb_keys)) {
+		put_cred(kcred);
 		return PTR_ERR(builtin_regdb_keys);
+	}
 
 	pr_notice("Loading compiled-in X.509 certificates for regulatory database\n");
 
 #ifdef CONFIG_CFG80211_USE_KERNEL_REGDB_KEYS
-	x509_load_certificate_list(shipped_regdb_certs,
-				   shipped_regdb_certs_len,
-				   builtin_regdb_keys);
+	regdb_load_cert_list(shipped_regdb_certs, shipped_regdb_certs_len,
+			     kcred);
 #endif
 #ifdef CONFIG_CFG80211_EXTRA_REGDB_KEYDIR
 	if (CONFIG_CFG80211_EXTRA_REGDB_KEYDIR[0] != '\0')
-		x509_load_certificate_list(extra_regdb_certs,
-					   extra_regdb_certs_len,
-					   builtin_regdb_keys);
+		regdb_load_cert_list(extra_regdb_certs, extra_regdb_certs_len,
+				     kcred);
 #endif
 
+	put_cred(kcred);
 	return 0;
 }
 
