@@ -10,6 +10,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/reboot.h>
 #include <linux/regmap.h>
 #include <linux/mfd/core.h>
 #include <linux/mfd/mt6323/core.h>
@@ -353,6 +354,98 @@ static const struct chip_data mt6397_core = {
 	.irq_init = mt6397_irq_init,
 };
 
+/*
+ * MT6359 power-off. Stock MediaTek kernels power the phone off by clearing
+ * RG_PWRHOLD in the PMIC (PPCCTL0 bit 0): the PMIC then drops every supply,
+ * or, with VBUS present, restarts into the bootloader's charger boot. The
+ * only other power-off handler is PSCI SYSTEM_OFF, and the MT6877 TF-A does
+ * not implement it ("MTK System Off: operation not handled."): the CPUs
+ * park with the PMIC on until the 10 s power-key reset. So take over on
+ * boards whose firmware lacks it, ahead of PSCI (legacy pm_power_off, which
+ * runs at SYS_OFF_PRIO_DEFAULT).
+ *
+ * PPCCTL0 also holds RG_USBDL_MODE and RG_WDTRST_ACT, so the register is
+ * read in the prepare stage, where pwrap may sleep, and the power-off stage
+ * (interrupts off, other CPUs stopped) only writes it.
+ */
+#define MT6359_PPCCTL0		0xa08
+#define MT6359_RG_PWRHOLD	BIT(0)
+
+struct mt6359_poweroff {
+	struct device *dev;
+	struct regmap *regmap;
+	unsigned int ppcctl0;
+	bool ppcctl0_valid;
+};
+
+static int mt6359_power_off_prepare(struct sys_off_data *data)
+{
+	struct mt6359_poweroff *po = data->cb_data;
+	int ret;
+
+	ret = regmap_read(po->regmap, MT6359_PPCCTL0, &po->ppcctl0);
+	po->ppcctl0_valid = !ret;
+	if (ret)
+		dev_err(po->dev, "power-off: PPCCTL0 read failed: %d\n", ret);
+
+	return NOTIFY_DONE;
+}
+
+static int mt6359_power_off(struct sys_off_data *data)
+{
+	struct mt6359_poweroff *po = data->cb_data;
+	int ret;
+
+	if (!po->ppcctl0_valid)
+		return NOTIFY_DONE;
+
+	dev_emerg(po->dev, "power-off: clearing PWRHOLD (PPCCTL0 0x%04x)\n",
+		  po->ppcctl0);
+	ret = regmap_write(po->regmap, MT6359_PPCCTL0,
+			   po->ppcctl0 & ~MT6359_RG_PWRHOLD);
+	if (ret) {
+		dev_emerg(po->dev, "power-off: PPCCTL0 write failed: %d\n", ret);
+		return NOTIFY_DONE;
+	}
+
+	/* The supplies drop within milliseconds; still running means it failed. */
+	mdelay(1000);
+	dev_emerg(po->dev, "power-off: still running 1 s after PWRHOLD clear\n");
+
+	return NOTIFY_DONE;
+}
+
+static void mt6359_power_off_init(struct platform_device *pdev,
+				  struct mt6397_chip *pmic)
+{
+	struct mt6359_poweroff *po;
+	int ret;
+
+	if (!of_device_is_system_power_controller(pdev->dev.of_node) &&
+	    !of_machine_is_compatible("mediatek,mt6877"))
+		return;
+
+	po = devm_kzalloc(&pdev->dev, sizeof(*po), GFP_KERNEL);
+	if (!po)
+		return;
+	po->dev = &pdev->dev;
+	po->regmap = pmic->regmap;
+
+	ret = devm_register_sys_off_handler(&pdev->dev,
+					    SYS_OFF_MODE_POWER_OFF_PREPARE,
+					    SYS_OFF_PRIO_HIGH,
+					    mt6359_power_off_prepare, po);
+	if (!ret)
+		ret = devm_register_sys_off_handler(&pdev->dev,
+						    SYS_OFF_MODE_POWER_OFF,
+						    SYS_OFF_PRIO_HIGH,
+						    mt6359_power_off, po);
+	if (ret)
+		dev_err(&pdev->dev, "power-off handler not registered: %d\n", ret);
+	else
+		dev_info(&pdev->dev, "power-off through PWRHOLD\n");
+}
+
 static int mt6397_probe(struct platform_device *pdev)
 {
 	int ret;
@@ -402,9 +495,13 @@ static int mt6397_probe(struct platform_device *pdev)
 	if (ret) {
 		irq_domain_remove(pmic->irq_domain);
 		dev_err(&pdev->dev, "failed to add child devices: %d\n", ret);
+		return ret;
 	}
 
-	return ret;
+	if (pmic_core == &mt6359_core)
+		mt6359_power_off_init(pdev, pmic);
+
+	return 0;
 }
 
 static const struct of_device_id mt6397_of_match[] = {
