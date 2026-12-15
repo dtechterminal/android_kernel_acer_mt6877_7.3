@@ -627,8 +627,10 @@ config M3_BOOT_GUARD
 	  keeps the request set and reloads the watchdog once; "reboot" arms
 	  it single stage and restarts into the bootloader. The guard also
 	  serves /proc/m3_boot_guard_init.rc for androidboot.init_rc. Needs
-	  RTC_DRV_MT6397 and no Linux watchdog driver. Never enable this in a
-	  release image.
+	  RTC_DRV_MT6397 and no Linux watchdog driver. Release images keep it
+	  (D100: LK leaves TOPRGU armed), with m3_boot_guard.stay=1 so a
+	  healthy boot disarms it; its diagnostics (M3_DIAG_RING and the
+	  noshell knob) stay lab-only.
 
 config M3_DIAG_RING
 	bool "Acer M3 diagnostic log ring in the metadata partition"

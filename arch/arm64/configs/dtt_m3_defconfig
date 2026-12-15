@@ -170,7 +170,15 @@ CONFIG_SERIAL_OF_PLATFORM=y
 CONFIG_SERIAL_8250_MT6577=y
 CONFIG_HW_RANDOM=y
 CONFIG_HW_RANDOM_MTK=y
-# CONFIG_M3_BOOT_GUARD is not set
+# D100 (1): LK leaves the TOPRGU watchdog armed, so the release keeps the boot guard. Its
+# keepalive reloads TOPRGU until the health acknowledgement (m3_boot_guard.stay=1 then
+# disarms it), and it serves /proc/m3_boot_guard_init.rc for androidboot.init_rc. It needs
+# the MT6359 RTC built in (RTC_DRV_MT6397, also the system clock across power-off) and no
+# Linux watchdog driver: MEDIATEK_WATCHDOG would adopt the running TOPRGU and ping it
+# forever, so a hung boot would never reset. r8f: the defconfig is the single source of the
+# phone kernel; the r8f lab .config differs from it only by the lab options listed after
+# the Android 17 block below.
+CONFIG_M3_BOOT_GUARD=y
 CONFIG_MTK_ECCCI_DRIVER=y
 CONFIG_I2C=y
 CONFIG_I2C_MT65XX=y
@@ -202,8 +210,9 @@ CONFIG_PINCTRL_MT6877=y
 # CONFIG_PINCTRL_MT6397 is not set
 CONFIG_GPIOLIB=y
 # CONFIG_HWMON is not set
-CONFIG_WATCHDOG=y
-CONFIG_MEDIATEK_WATCHDOG=y
+# No watchdog driver (see M3_BOOT_GUARD above), so no watchdog core either.
+# CONFIG_WATCHDOG is not set
+# CONFIG_MEDIATEK_WATCHDOG is not set
 CONFIG_MFD_MT6397=y
 CONFIG_MFD_MT6360=y
 CONFIG_REGULATOR=y
@@ -244,6 +253,9 @@ CONFIG_EXTCON=y
 CONFIG_PHY_MTK_TPHY=y
 CONFIG_USB_MTU3=y
 CONFIG_USB_MTU3_DUAL_ROLE=y
+# usb0 is peripheral-only with mediatek,force-vbus in the board DTB: without the stock
+# connect settings no host enumerates the gadget (NCM tether, D75 recovery USB).
+CONFIG_M3_USB_DEVICE_CONNECT=y
 CONFIG_USB_ROLE_SWITCH=y
 CONFIG_TYPEC=y
 CONFIG_TYPEC_TCPM=y
@@ -257,6 +269,7 @@ CONFIG_MMC=y
 CONFIG_MMC_BLOCK=y
 CONFIG_MMC_MTK=y
 CONFIG_RTC_CLASS=y
+CONFIG_RTC_DRV_MT6397=y
 CONFIG_COMMON_CLK_MT6877=y
 CONFIG_COMMON_CLK_MT6877_MMSYS=y
 # CONFIG_COMMON_CLK_MT2712 is not set
@@ -502,3 +515,19 @@ CONFIG_IP6_NF_MATCH_RPFILTER=y
 CONFIG_USB_NET_CDC_EEM=y
 CONFIG_USB_NET_AQC111=y
 CONFIG_USB_RTL8150=y
+
+# r8f: lab options the r8f lab .config had and this release defconfig leaves out (diff of
+# out/dtt-r8f/kernel/cpufreq/config against this file's output; everything else in that
+# diff is a dependency or a default of these):
+# - diagnostics: M3_DIAG_RING (metadata log ring), PSTORE/PSTORE_RAM/CONSOLE/PMSG (ramoops),
+#   PM_DEBUG/PM_SLEEP_DEBUG, M3_LAB_USB_DEVICE (10 s USB register log),
+#   M3_LAB_TOUCH_LOG, DRM_PANEL_AI_ST7785M_M3_LAB (raw DCS/DSI sysfs knobs),
+#   DRM_CLIENT_DTT_BOOT_TE_PROBE (panel TE counter), CMDLINE_EXTEND "printk.devkmsg=on",
+#   EXPERT/DEBUG_KERNEL;
+# - required off by the product VINTF fragment (D50) or D51: CPU_FREQ_STAT, KFENCE,
+#   MAGIC_SYSRQ, PROFILING (and UID_SYS_STATS), TRACE_GPU_MEM, USERFAULTFD,
+#   NETFILTER_XT_TARGET_TRACE, STACKTRACE;
+# - MODULE_SIG_FORCE stays on here (D30); the lab turned it off for the r7f-signed Wi-Fi
+#   modules (dtt_m3_lab_nosigforce.config, D100 (3)).
+# kernel/int/build.sh device checks the guard, the RTC, no watchdog driver and the USB
+# connect settings, and that MCUPM CPUFreq is on (dtt_m3_nocpufreq.config is the fallback).
