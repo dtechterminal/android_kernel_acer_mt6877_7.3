@@ -34,6 +34,7 @@
 #include "mtk_drm_drv.h"
 
 #define DSI_START		0x00
+#define VM_CMD_START			BIT(16)
 
 #define DSI_INTEN		0x08
 
@@ -43,6 +44,7 @@
 #define TE_RDY_INT_FLAG			BIT(2)
 #define VM_DONE_INT_FLAG		BIT(3)
 #define EXT_TE_RDY_INT_FLAG		BIT(4)
+#define VM_CMD_DONE_INT_FLAG		BIT(5)
 #define DSI_BUSY			BIT(31)
 
 #define DSI_CON_CTRL		0x10
@@ -142,7 +144,11 @@
 
 /* DSI_VM_CMD_CON */
 #define VM_CMD_EN			BIT(0)
+#define VM_LONG_PACKET			BIT(1)
 #define TS_VFP_EN			BIT(5)
+/* DSI_VM_CMD_DATA0..: the payload, right after DSI_VM_CMD_CON */
+#define DSI_VM_CMD_DATA0		0x04
+#define DSI_VM_CMD_DATA_MAX		16
 
 /* DSI_SHADOW_DEBUG */
 #define FORCE_COMMIT			BIT(0)
@@ -1162,6 +1168,51 @@ static ssize_t mtk_dsi_host_send_cmd(struct mtk_dsi *dsi,
 		return 0;
 }
 
+/*
+ * DTT r8j: a write sent in the vertical front porch of the running video
+ * stream (the DSI's VM command, as MediaTek's own driver does it), so video
+ * does not stop. mtk_dsi_host_transfer's usual path stops video, switches to
+ * command mode and restarts it, which a panel taking its timing from the
+ * stream (ST7785M RAMCTRL DM=01) shows as a partly black frame.
+ */
+static ssize_t mtk_dsi_vm_write(struct mtk_dsi *dsi, const struct mipi_dsi_msg *msg)
+{
+	const u32 con_reg = dsi->driver_data->reg_vm_cmd_off;
+	const u8 *tx = msg->tx_buf;
+	u32 con, val;
+	size_t i, j;
+	int ret;
+
+	if (MTK_DSI_HOST_IS_READ(msg->type) || !msg->tx_len ||
+	    msg->tx_len > DSI_VM_CMD_DATA_MAX)
+		return -EINVAL;
+
+	if (msg->tx_len > 2) {
+		for (i = 0; i < msg->tx_len; i += 4) {
+			val = 0;
+			for (j = i; j < min(i + 4, msg->tx_len); j++)
+				val |= (u32)tx[j] << ((j - i) * 8);
+			writel(val, dsi->regs + con_reg + DSI_VM_CMD_DATA0 + i);
+		}
+		con = (msg->tx_len << 16) | (msg->type << 8) | VM_LONG_PACKET;
+	} else if (msg->tx_len == 2) {
+		con = ((u32)tx[1] << 24) | (tx[0] << 16) | (msg->type << 8);
+	} else {
+		con = (tx[0] << 16) | (msg->type << 8);
+	}
+	writel(con | VM_CMD_EN | TS_VFP_EN, dsi->regs + con_reg);
+
+	mtk_dsi_mask(dsi, DSI_INTSTA, VM_CMD_DONE_INT_FLAG, 0);
+	mtk_dsi_mask(dsi, DSI_START, VM_CMD_START, 0);
+	mtk_dsi_mask(dsi, DSI_START, VM_CMD_START, VM_CMD_START);
+	/* At most a frame (16.7 ms at 60 Hz) until the next front porch. */
+	ret = readl_poll_timeout(dsi->regs + DSI_INTSTA, val,
+				 val & VM_CMD_DONE_INT_FLAG, 100, 50000);
+	mtk_dsi_mask(dsi, DSI_START, VM_CMD_START, 0);
+	mtk_dsi_mask(dsi, DSI_INTSTA, VM_CMD_DONE_INT_FLAG, 0);
+	return ret;
+}
+
 static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 				     const struct mipi_dsi_msg *msg)
 {
@@ -1175,6 +1226,8 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 	int ret, i;
 
 	dsi_mode = readl(dsi->regs + DSI_MODE_CTRL);
+	if (msg->flags & MIPI_DSI_MSG_DTT_VFP)
+		return (dsi_mode & MODE) ? mtk_dsi_vm_write(dsi, msg) : -EINVAL;
 	if (dsi_mode & MODE) {
 		mtk_dsi_stop(dsi);
 		ret = mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
