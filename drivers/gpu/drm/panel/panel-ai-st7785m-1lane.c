@@ -102,10 +102,19 @@ module_param(fast_wake, bool, 0644);
 MODULE_PARM_DESC(fast_wake,
 		 "Blank with sleep-in only and wake with sleep-out + display-on (default: on); off: stock reset and full init on every wake");
 
-static unsigned int wake_check = 2;
+/*
+ * r8j: off by default. The fast wake re-sends the init table (wake_table),
+ * which restores a panel that lost its registers as well as the cold init's
+ * table does, so the readbacks no longer decide anything. They cost time
+ * (the blank's sleep-in 135 ms with them, 39-80 ms without) and, after a
+ * kernel cold init, the panel answers them with garbage (80 80 80 40, rx
+ * type 0x10) or not at all: on r8j the owner's lab saw a 2 s DSI read
+ * timeout and a 2.67 s wake from one such read. Kept as a lab knob.
+ */
+static unsigned int wake_check;
 module_param(wake_check, uint, 0644);
 MODULE_PARM_DESC(wake_check,
-		 "Readback before a fast wake, against the values read after sleep-in: 0 none, 1 power mode (0Ah), 2 power mode, MADCTL, COLMOD and signal mode (default)");
+		 "Readback before a fast wake, against the values read after sleep-in: 0 none (default), 1 power mode (0Ah), 2 power mode, MADCTL, COLMOD and signal mode");
 
 static unsigned int slpout_ms = 120;
 module_param(slpout_ms, uint, 0644);
@@ -137,9 +146,14 @@ MODULE_PARM_DESC(enable_settle_ms, "Wait after enable()'s RAMCTRL DM=01, ms (def
  * cold_timing=1 runs the cold init with the datasheet's reset timing (10 ms
  * low, 120 ms before sleep-out) instead of Acer's 470 ms of reset delays.
  */
-static bool wake_table;
+/*
+ * r8j: on by default. Owner, lab step 2.3 on r8j: the white flash on every
+ * fast wake (sleep-out + display-on only) becomes "very rarely, only for
+ * milliseconds" with the table re-sent; it costs about 2 ms of prepare.
+ */
+static bool wake_table = true;
 module_param(wake_table, bool, 0644);
-MODULE_PARM_DESC(wake_table, "Fast wake: re-send the init table after sleep-out (default: off)");
+MODULE_PARM_DESC(wake_table, "Fast wake: re-send the init table after sleep-out (default: on); off: display-on and RAMWR only, as r8i");
 
 static unsigned int cold_timing;
 module_param(cold_timing, uint, 0644);
