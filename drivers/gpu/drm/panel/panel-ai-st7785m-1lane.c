@@ -8,6 +8,7 @@
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
+#include <linux/backlight.h>
 #include <linux/delay.h>
 #include <linux/dtt_boot_progress.h>
 #include <linux/gpio/consumer.h>
@@ -154,9 +155,37 @@ module_param(handover_rgb, bool, 0644);
 MODULE_PARM_DESC(handover_rgb,
 		 "Switch the panel adopted from LK to DM=01 (host-timed scan) at the shell's handover (default: on); off: at its first blank, as r8i");
 
+/*
+ * r8j lab: how the DM=00 -> DM=01 switch of the adopted panel (handover or
+ * rgb_timing) is made invisible. On r8j's first boot the owner saw a jump at
+ * the handover. r8f-bootbar measured the same switch at the LK -> kernel
+ * handover: a partly black frame (mtk_dsi stops video for the command, and
+ * the panel, already on DM=01, has no timing until video restarts) and the
+ * picture moving about 4 panel columns (DM=01 places the columns from the RGB
+ * timing, DM=00 scans GRAM from column 0).
+ */
+static unsigned int rgb_switch;
+module_param(rgb_switch, uint, 0644);
+MODULE_PARM_DESC(rgb_switch,
+		 "DM=01 switch: 0 command mode, video stops for it (default); 1 in the video's vertical front porch, video keeps running");
+
+static unsigned int rgb_dark_ms;
+module_param(rgb_dark_ms, uint, 0644);
+MODULE_PARM_DESC(rgb_dark_ms, "DM=01 switch: backlight off from just before it until N ms after it (default 0: off; max 500)");
+
+static unsigned int rgb_dim_ms;
+module_param(rgb_dim_ms, uint, 0644);
+MODULE_PARM_DESC(rgb_dim_ms, "DM=01 switch: backlight dimmed to 0 over N ms before it and back over N ms after it (default 0: off; max 1000)");
+
+static char rgbctrl[16];
+module_param_string(rgbctrl, rgbctrl, sizeof(rgbctrl), 0644);
+MODULE_PARM_DESC(rgbctrl,
+		 "DM=01 switch: RGBCTRL (B1) bytes \"p1 p2 p3\" in hex sent before it (default empty: not sent; the panel keeps its reset value)");
+
 /* The one panel on the M3, for the rgb_timing knob. */
 static struct st7785m_panel *st7785m_one;
 static int st7785m_switch_rgb(struct st7785m_panel *ctx, const char *why);
+static int st7785m_switch_stock(struct st7785m_panel *ctx);
 
 static int rgb_timing_set(const char *val, const struct kernel_param *kp)
 {
@@ -165,10 +194,10 @@ static int rgb_timing_set(const char *val, const struct kernel_param *kp)
 
 	if (ret)
 		return ret;
-	if (!on)
-		return -EINVAL;
 	if (!READ_ONCE(st7785m_one))
 		return -ENODEV;
+	if (!on)
+		return st7785m_switch_stock(st7785m_one);
 	return st7785m_switch_rgb(st7785m_one, "rgb_timing");
 }
 
@@ -188,7 +217,7 @@ static const struct kernel_param_ops rgb_timing_ops = {
 };
 module_param_cb(rgb_timing, &rgb_timing_ops, NULL, 0644);
 MODULE_PARM_DESC(rgb_timing,
-		 "Read: the adopted panel's scan mode. Write 1: switch it to DM=01 now (lab)");
+		 "Read: the adopted panel's scan mode. Write 1: switch it to DM=01 now; 0: back to LK's DM=00 until the next blank (lab)");
 
 /* Datasheet: sleep-in to the next sleep-out. */
 #define ST7785M_SLPIN_TO_SLPOUT_US	120000
@@ -871,15 +900,65 @@ static int st7785m_enable(struct drm_panel *panel)
 }
 
 /*
+ * r8j: one RAMCTRL write while video runs. vfp (rgb_switch 1) sends it in
+ * the video's vertical front porch; if the host refuses that, it goes the
+ * usual way (video stops for the command).
+ */
+static ssize_t st7785m_write_in_video(struct st7785m_panel *ctx, const u8 *buf, size_t len,
+				      bool vfp, bool *in_vfp)
+{
+	struct mipi_dsi_msg msg = {
+		.channel = ctx->dsi->channel,
+		.type = len > 2 ? MIPI_DSI_GENERIC_LONG_WRITE : MIPI_DSI_GENERIC_SHORT_WRITE_2_PARAM,
+		.flags = MIPI_DSI_MSG_DTT_VFP,
+		.tx_buf = buf,
+		.tx_len = len,
+	};
+	ssize_t ret;
+
+	*in_vfp = false;
+	if (vfp) {
+		ret = ctx->dsi->host->ops->transfer(ctx->dsi->host, &msg);
+		if (ret >= 0) {
+			*in_vfp = true;
+			return ret;
+		}
+		dev_warn(&ctx->dsi->dev, "st7785m: front-porch write failed: %zd; sending it with video stopped\n",
+			 ret);
+	}
+	return mipi_dsi_generic_write(ctx->dsi, buf, len);
+}
+
+/* r8j lab (rgb_dim_ms): step the backlight from one level to another. */
+static void st7785m_ramp(struct backlight_device *bl, int from, int to, unsigned int ms)
+{
+	unsigned int steps = max(ms / 10, 1U), i;
+
+	for (i = 1; i <= steps; i++) {
+		backlight_device_set_brightness(bl, from + (to - from) * (int)i / (int)steps);
+		msleep(ms / steps);
+	}
+}
+
+/*
  * r8j: switch the panel adopted from LK to DM=01 while video runs, as enable()
- * does on every wake. mtk_dsi sends the command between two video frames; the
- * panel's scan then follows the host frame by frame (60 Hz, no tearing).
+ * does on every wake; the panel's scan then follows the host frame by frame
+ * (60 Hz, no tearing). rgb_switch, rgb_dark_ms, rgb_dim_ms and rgbctrl are
+ * the lab's candidates for hiding the switch.
  */
 static int st7785m_switch_rgb(struct st7785m_panel *ctx, const char *why)
 {
 	static const u8 ramctrl[] = { 0xb0, 0x00, ST7785M_RAMCTRL_RGB };
-	ktime_t start = ktime_get();
+	struct backlight_device *bl = ctx->panel.backlight;
+	unsigned int dark = min(READ_ONCE(rgb_dark_ms), 500U);
+	unsigned int dim = min(READ_ONCE(rgb_dim_ms), 1000U);
+	bool vfp = READ_ONCE(rgb_switch) == 1, in_vfp = false, ctrl_vfp = false;
+	char ctrl_note[40] = "";
+	u8 p[3];
+	int level = 0;
+	s64 took;
 	ssize_t ret;
+	ktime_t start;
 
 	mutex_lock(&ctx->dm_lock);
 	if (!ctx->dm00) {
@@ -887,16 +966,72 @@ static int st7785m_switch_rgb(struct st7785m_panel *ctx, const char *why)
 		dev_info(&ctx->dsi->dev, "st7785m: %s: panel already on DM=01 (or blank)\n", why);
 		return 0;
 	}
-	ret = mipi_dsi_generic_write(ctx->dsi, ramctrl, sizeof(ramctrl));
+	/* Only hide it behind a backlight that is on. */
+	if (bl && !backlight_is_blank(bl))
+		level = bl->props.brightness;
+	if (!level)
+		dark = dim = 0;
+	if (dim)
+		st7785m_ramp(bl, level, 0, dim);
+	else if (dark)
+		backlight_disable(bl);
+
+	if (sscanf(rgbctrl, "%hhx %hhx %hhx", &p[0], &p[1], &p[2]) == 3) {
+		const u8 b1[] = { 0xb1, 0x00, p[0], 0x00, p[1], 0x00, p[2] };
+
+		ret = st7785m_write_in_video(ctx, b1, sizeof(b1), vfp, &ctrl_vfp);
+		snprintf(ctrl_note, sizeof(ctrl_note), ", RGBCTRL %02x %02x %02x: %zd",
+			 p[0], p[1], p[2], ret < 0 ? ret : 0);
+	}
+	start = ktime_get();
+	ret = st7785m_write_in_video(ctx, ramctrl, sizeof(ramctrl), vfp, &in_vfp);
+	took = st7785m_us_since(start);
 	if (ret >= 0)
 		ctx->dm00 = false;
+
+	if (dim) {
+		msleep(34);
+		st7785m_ramp(bl, 0, level, dim);
+	} else if (dark) {
+		msleep(dark);
+		backlight_enable(bl);
+	}
 	mutex_unlock(&ctx->dm_lock);
 	if (ret < 0)
 		dev_warn(&ctx->dsi->dev, "st7785m: %s: RAMCTRL DM=01 failed: %zd; still DM=00 until the first blank\n",
 			 why, ret);
 	else
-		dev_info(&ctx->dsi->dev, "st7785m: %s: RAMCTRL DM=01 on the adopted panel (b0 %02x) in %lld us\n",
-			 why, ST7785M_RAMCTRL_RGB, st7785m_us_since(start));
+		dev_info(&ctx->dsi->dev, "st7785m: %s: RAMCTRL DM=01 on the adopted panel (b0 %02x) in %lld us (%s%s%s)\n",
+			 why, ST7785M_RAMCTRL_RGB, took,
+			 in_vfp ? "in the front porch, video kept running" : "video stopped for it",
+			 dim ? ", backlight dimmed through it" : dark ? ", backlight off across it" : "",
+			 ctrl_note);
+	return ret < 0 ? ret : 0;
+}
+
+/*
+ * r8j lab (rgb_timing=0): put the lit panel back on LK's DM=00, so the switch
+ * can be tried again without a reboot. Cleared like the adopted state, by
+ * the next blank.
+ */
+static int st7785m_switch_stock(struct st7785m_panel *ctx)
+{
+	static const u8 ramctrl[] = { 0xb0, 0x00, ST7785M_RAMCTRL_STOCK };
+	bool in_vfp;
+	ssize_t ret;
+
+	mutex_lock(&ctx->dm_lock);
+	if (ctx->dm00 || !ctx->panel.prepared) {
+		mutex_unlock(&ctx->dm_lock);
+		dev_info(&ctx->dsi->dev, "st7785m: rgb_timing: panel already on DM=00 (or blank)\n");
+		return 0;
+	}
+	ret = st7785m_write_in_video(ctx, ramctrl, sizeof(ramctrl), READ_ONCE(rgb_switch) == 1, &in_vfp);
+	if (ret >= 0)
+		ctx->dm00 = true;
+	mutex_unlock(&ctx->dm_lock);
+	dev_info(&ctx->dsi->dev, "st7785m: rgb_timing: RAMCTRL DM=00 (b0 %02x): %zd%s\n",
+		 ST7785M_RAMCTRL_STOCK, ret < 0 ? ret : 0, in_vfp ? " (front porch)" : "");
 	return ret < 0 ? ret : 0;
 }
 
