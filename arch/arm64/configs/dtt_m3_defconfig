@@ -4,6 +4,19 @@ CONFIG_SYSVIPC=y
 CONFIG_POSIX_MQUEUE=y
 CONFIG_NO_HZ_IDLE=y
 CONFIG_HIGH_RES_TIMERS=y
+# r8k (platform audit rows 6, 7): fewer idle wakeups. RCU callbacks are offloaded from
+# every CPU (same as rcu_nocbs=all) and batched lazily for seconds while idle (same as
+# rcutree.enable_rcu_lazy=1); per-CPU power-efficient workqueues run unbound (same as
+# workqueue.power_efficient=1), so their timers no longer wake the CPU that queued them.
+# Each can be turned back off on the command line (rcutree.enable_rcu_lazy=0,
+# workqueue.power_efficient=0). dtt_m3_power.config holds them so the build gate checks them.
+# RCU_EXPERT only opens these choices; TASKS_TRACE_RCU_NO_MB keeps its non-expert value.
+CONFIG_RCU_EXPERT=y
+# CONFIG_TASKS_TRACE_RCU_NO_MB is not set
+CONFIG_RCU_NOCB_CPU=y
+CONFIG_RCU_NOCB_CPU_DEFAULT_ALL=y
+CONFIG_RCU_LAZY=y
+CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y
 CONFIG_BPF_SYSCALL=y
 CONFIG_BPF_JIT=y
 CONFIG_BPF_UNPRIV_DEFAULT_OFF=y
