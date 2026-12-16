@@ -218,18 +218,31 @@ MODULE_PARM_DESC(handover_rgb,
  * the panel, already on DM=01, has no timing until video restarts) and the
  * picture moving about 4 panel columns (DM=01 places the columns from the RGB
  * timing, DM=00 scans GRAM from column 0).
- * r8j default 1 (front porch): lab-r8j-3 sent it there 3 of 3 times on the
- * adopted panel (6.7-7.7 ms, video kept running); a refused send falls back
- * to 0. The column shift is not addressed (rgbctrl, J5, untested).
+ * r8j had default 1 (front porch): lab-r8j-3 sent it there 3 of 3 times on
+ * the adopted panel (6.7-7.7 ms, video kept running), but "sent" only meant
+ * the DSI raised VM_CMD_DONE.
+ *
+ * r8j-tear (owner, 2026-12-16 "tearing is back"): the panel does not take
+ * RAMCTRL from the front porch. RAMCTRL is a 3-byte generic long write
+ * (b0 00 11, this panel's pad byte); the VM command carries it in HS inside
+ * the stream and the DSI reports it done, but the panel stays on DM=00 and
+ * scans GRAM on its own oscillator, so every r8j frame tore (the r5x tearing,
+ * fixed by c8b7f8405, came back). A short DCS write (display-on, 29 00) from
+ * the front porch does work (lab-r8j-4 dispon-late group), so only the long
+ * write is lost. Default 0 again: video stops for the command, the way r5x
+ * proved (TE period == host period) and r8h/r8i shipped. The stopped video
+ * shows as a partly black frame and a column jump on a lit panel, so
+ * rgb_dark_ms (default 34, two frames) keeps the backlight off across it, and
+ * bct3220 wake_hold_ms then holds the light-up like a wake's.
  */
-static unsigned int rgb_switch = 1;
+static unsigned int rgb_switch;
 module_param(rgb_switch, uint, 0644);
 MODULE_PARM_DESC(rgb_switch,
-		 "DM=01 switch: 0 command mode, video stops for it; 1 in the video's vertical front porch, video keeps running (default)");
+		 "DM=01 switch: 0 command mode, video stops for it (default); 1 in the video's vertical front porch, video keeps running (the panel ignores it: r8j-tear)");
 
-static unsigned int rgb_dark_ms;
+static unsigned int rgb_dark_ms = 34;
 module_param(rgb_dark_ms, uint, 0644);
-MODULE_PARM_DESC(rgb_dark_ms, "DM=01 switch: backlight off from just before it until N ms after it (default 0: off; max 500)");
+MODULE_PARM_DESC(rgb_dark_ms, "DM=01 switch: backlight off from just before it until N ms after it (default 34; 0: off; max 500)");
 
 static unsigned int rgb_dim_ms;
 module_param(rgb_dim_ms, uint, 0644);
@@ -260,6 +273,12 @@ MODULE_PARM_DESC(rgbctrl,
  * normally-white TN shows white for longer than the 35 ms to the backlight.
  * The front-porch send keeps the stream running; a refused send falls back
  * to the stopped-video way.
+ *
+ * r8j-tear: default 1 again. The 0 of 7 white with wake_dm 2 was the panel
+ * never leaving DM=00 (the front-porch long write is lost, see rgb_switch),
+ * so it scanned on its own clock and tore after every wake. With wake_dm 1
+ * the white first frame comes back; bct3220 wake_hold_ms (default 150, 0 of 7
+ * white on 2026-12-15) keeps the light off until the panel shows the stream.
  */
 static unsigned int wake_dispon;
 module_param(wake_dispon, uint, 0644);
@@ -269,9 +288,9 @@ static unsigned int wake_dispon_ms = 17;
 module_param(wake_dispon_ms, uint, 0644);
 MODULE_PARM_DESC(wake_dispon_ms, "wake_dispon=1: video time before display-on, ms (default 17, one frame; max 200)");
 
-static unsigned int wake_dm = 2;
+static unsigned int wake_dm = 1;
 module_param(wake_dm, uint, 0644);
-MODULE_PARM_DESC(wake_dm, "Wake DM=01 switch in enable(): 0 none (stays DM=00), 1 video stopped for it, 2 in the front porch, video kept running (default)");
+MODULE_PARM_DESC(wake_dm, "Wake DM=01 switch in enable(): 0 none (stays DM=00), 1 video stopped for it (default), 2 in the front porch, video kept running (the panel ignores it: r8j-tear)");
 
 /* The one panel on the M3, for the rgb_timing knob. */
 static struct st7785m_panel *st7785m_one;
