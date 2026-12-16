@@ -24,11 +24,16 @@ struct bct3220 {
  * r8j wake-white lab: hold a light-up from dark (0 -> level) for N ms before
  * the enable line goes high. The writer (the shell, one vblank after its first
  * wake frame) blocks for that time while video keeps running, so the panel has
- * shown its first frames for N ms longer before it is lit. 0: off (default).
+ * shown its first frames for N ms longer before it is lit.
+ *
+ * r8j-tear: default 150. The panel's DM=01 switch stops video again (the
+ * front-porch send never reached the panel, so r8j tore), and the panel then
+ * shows white for longer than the 35 ms to the light (6 of 6 white without a
+ * hold, 0 of 7 with 150 ms, owner video 2026-12-15 22:36).
  */
-static unsigned int wake_hold_ms;
+static unsigned int wake_hold_ms = 150;
 module_param(wake_hold_ms, uint, 0644);
-MODULE_PARM_DESC(wake_hold_ms, "Light-up from dark: wait N ms before the enable line goes high (lab; default 0, max 500)");
+MODULE_PARM_DESC(wake_hold_ms, "Light-up from dark: wait N ms before the enable line goes high (default 150, 0: off, max 500)");
 
 static int bct3220_program(struct bct3220 *chip, int level)
 {
