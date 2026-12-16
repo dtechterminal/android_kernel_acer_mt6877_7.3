@@ -17,6 +17,12 @@ CONFIG_RCU_NOCB_CPU=y
 CONFIG_RCU_NOCB_CPU_DEFAULT_ALL=y
 CONFIG_RCU_LAZY=y
 CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y
+# r8k-irqtime (r8j-perf finding 3): hardirq and softirq time is measured with sched_clock
+# at each IRQ entry/exit, so the scheduler's IRQ utilisation (HAVE_SCHED_AVG_IRQ) feeds
+# schedutil. Without it an A78 that runs only network softirq reads as idle and stays at
+# its lowest OPP. sched_clock is the 13 MHz arch counter, so the cost is a CNTVCT read per
+# transition; irqtime=0 on the command line turns it back off at boot.
+CONFIG_IRQ_TIME_ACCOUNTING=y
 CONFIG_BPF_SYSCALL=y
 CONFIG_BPF_JIT=y
 CONFIG_BPF_UNPRIV_DEFAULT_OFF=y
