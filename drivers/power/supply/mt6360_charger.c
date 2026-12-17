@@ -9,6 +9,7 @@
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/linear_range.h>
+#include <linux/mfd/core.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -164,6 +165,12 @@ struct mt6360_chg_info {
 	bool restore_chg_en;
 	int requested_ichg_ua;
 	unsigned long cooling_state;
+	/* r8k-usbhub: the sibling TCPC's tcpm power supply (see mt6360_tcpm_current_ua) */
+	struct power_supply *tcpm_psy;
+	struct notifier_block psy_nb;
+	struct delayed_work tcpm_work;
+	unsigned int tcpm_tries;
+	int aicr_ua;
 };
 
 enum mt6360_iinlmtsel {
@@ -197,16 +204,40 @@ static int mt6360_get_chrdet_ext_stat(struct mt6360_chg_info *mci,
 	return 0;
 }
 
+/*
+ * r8k-usbhub: is the charger input powered by the port partner? CHRDET_EXT
+ * (FOD_STAT) alone cannot say: it stays set while the M3 sources VBUS itself
+ * through the OTG boost (tcpm's vbus-supply, for a hub or a dongle). The boost
+ * is OPA_MODE in CHG_CTRL1, so VBUS counts only while the boost is off. This
+ * needs no tcpm state, so a source that tcpm has not (yet) seen still charges.
+ * Replaces 912e0156f (tcpm attach state), which also reported online in
+ * source mode.
+ */
+static int mt6360_vbus_online(struct mt6360_chg_info *mci, bool *online)
+{
+	unsigned int ctrl1;
+	int ret;
+
+	ret = mt6360_get_chrdet_ext_stat(mci, online);
+	if (ret < 0 || !*online)
+		return ret;
+	ret = regmap_read(mci->regmap, MT6360_PMU_CHG_CTRL1, &ctrl1);
+	if (ret < 0)
+		return ret;
+	*online = !(ctrl1 & MT6360_OPA_MODE_MASK);
+	return 0;
+}
+
 static int mt6360_charger_get_online(struct mt6360_chg_info *mci,
 				     union power_supply_propval *val)
 {
 	int ret;
-	bool pwr_rdy;
+	bool online;
 
-	ret = mt6360_get_chrdet_ext_stat(mci, &pwr_rdy);
+	ret = mt6360_vbus_online(mci, &online);
 	if (ret < 0)
 		return ret;
-	val->intval = pwr_rdy ? true : false;
+	val->intval = online;
 	return 0;
 }
 
@@ -217,7 +248,7 @@ static int mt6360_charger_get_status(struct mt6360_chg_info *mci,
 	unsigned int regval;
 	bool pwr_rdy;
 
-	ret = mt6360_get_chrdet_ext_stat(mci, &pwr_rdy);
+	ret = mt6360_vbus_online(mci, &pwr_rdy);
 	if (ret < 0)
 		return ret;
 	if (!pwr_rdy) {
@@ -695,6 +726,8 @@ static const struct regulator_desc mt6360_otg_rdesc = {
 	.enable_mask = MT6360_OPA_MODE_MASK,
 };
 
+static void mt6360_update_aicr(struct mt6360_chg_info *mci);
+
 static irqreturn_t mt6360_pmu_attach_i_handler(int irq, void *data)
 {
 	struct mt6360_chg_info *mci = data;
@@ -745,41 +778,109 @@ static irqreturn_t mt6360_pmu_attach_i_handler(int irq, void *data)
 	dev_dbg(mci->dev, "Received attach interrupt, chg_type = %d\n", mci->psy_usb_type);
 	if (last_usb_type != mci->psy_usb_type)
 		power_supply_changed(mci->psy);
+	if (mci->pwr_rdy)
+		mt6360_update_aicr(mci);
 out:
 	mutex_unlock(&mci->chgdet_lock);
 	return IRQ_HANDLED;
 }
 
+/* r8k-usbhub: the port partner's current from tcpm (PD contract or Rp 1.5/3.0 A), else 0. */
+static int mt6360_tcpm_current_ua(struct mt6360_chg_info *mci)
+{
+	struct power_supply *tcpm = READ_ONCE(mci->tcpm_psy);
+	union power_supply_propval val;
+
+	if (!tcpm || power_supply_get_property(tcpm, POWER_SUPPLY_PROP_CURRENT_MAX, &val))
+		return 0;
+	return max(val.intval, 0);
+}
+
+/*
+ * r8k-usbhub: input current limit (IINLMTSEL is AICR, ILIM off) from what the
+ * source offers, instead of whatever AICR LK or the reset left: the tcpm
+ * current (PD contract, Rp 1.5 A or 3.0 A) when there is one, else the BC1.2
+ * result (DCP 2 A, CDP 1.5 A, SDP and unknown 500 mA). MIVR still backs off a
+ * weak adapter. Called with chgdet_lock held, only while online.
+ */
+static void mt6360_update_aicr(struct mt6360_chg_info *mci)
+{
+	union power_supply_propval val;
+	const char *why = "tcpm";
+	int ua = mt6360_tcpm_current_ua(mci);
+
+	if (!ua) {
+		switch (mci->psy_usb_type) {
+		case POWER_SUPPLY_USB_TYPE_DCP:
+			ua = 2000000;
+			why = "BC1.2 DCP";
+			break;
+		case POWER_SUPPLY_USB_TYPE_CDP:
+			ua = 1500000;
+			why = "BC1.2 CDP";
+			break;
+		default:
+			ua = 500000;
+			why = "USB default";
+			break;
+		}
+	}
+	ua = clamp(ua, MT6360_AICR_MIN, MT6360_AICR_MAX);
+	if (ua == mci->aicr_ua)
+		return;
+	val.intval = ua;
+	if (mt6360_charger_set_aicr(mci, &val))
+		return;
+	mci->aicr_ua = ua;
+	dev_info(mci->dev, "input current limit %d mA (%s)\n", ua / 1000, why);
+}
+
 static void mt6360_handle_chrdet_ext_evt(struct mt6360_chg_info *mci)
 {
 	int ret;
-	bool pwr_rdy;
+	bool pwr_rdy, bc12;
 
 	mutex_lock(&mci->chgdet_lock);
-	ret = mt6360_get_chrdet_ext_stat(mci, &pwr_rdy);
+	ret = mt6360_vbus_online(mci, &pwr_rdy);
 	if (ret < 0)
 		goto out;
-	if (mci->pwr_rdy == pwr_rdy) {
-		dev_dbg(mci->dev, "Received vbus interrupt, pwr_rdy is same(%d)\n", pwr_rdy);
+	/*
+	 * r8k-usbhub: BC1.2 only probes D+/D- for a source that offers no
+	 * current of its own (Rp default without PD). With PD or Rp 1.5/3.0 A
+	 * it adds nothing, and the M3 may be USB host on those lines (a hub
+	 * after a data role or power role swap), where the probe must not run.
+	 */
+	bc12 = pwr_rdy && !mt6360_tcpm_current_ua(mci);
+	if (mci->pwr_rdy == pwr_rdy && mci->bc12_en == bc12) {
+		if (pwr_rdy)
+			mt6360_update_aicr(mci);
 		goto out;
 	}
-	mci->pwr_rdy = pwr_rdy;
-	dev_dbg(mci->dev, "Received vbus interrupt, pwr_rdy = %d\n", pwr_rdy);
-	if (!pwr_rdy) {
+	if (mci->pwr_rdy != pwr_rdy)
+		dev_dbg(mci->dev, "vbus change, pwr_rdy = %d\n", pwr_rdy);
+	if (!pwr_rdy || !bc12) {
 		mci->psy_usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+		mci->aicr_ua = 0;
 		power_supply_changed(mci->psy);
-		if (mci->battery) {
+		if (!pwr_rdy && mci->battery) {
 			mutex_lock(&mci->window_lock);
 			mci->window.safety_stop = false;
 			mutex_unlock(&mci->window_lock);
 		}
 	}
-	ret = regmap_update_bits(mci->regmap,
-				 MT6360_PMU_DEVICE_TYPE,
-				 MT6360_USBCHGEN_MASK,
-				 pwr_rdy ? MT6360_USBCHGEN_MASK : 0);
-	if (!ret)
-		mci->bc12_en = pwr_rdy;
+	if (mci->pwr_rdy != pwr_rdy)
+		power_supply_changed(mci->psy);
+	mci->pwr_rdy = pwr_rdy;
+	if (mci->bc12_en != bc12) {
+		ret = regmap_update_bits(mci->regmap,
+					 MT6360_PMU_DEVICE_TYPE,
+					 MT6360_USBCHGEN_MASK,
+					 bc12 ? MT6360_USBCHGEN_MASK : 0);
+		if (!ret)
+			mci->bc12_en = bc12;
+	}
+	if (pwr_rdy)
+		mt6360_update_aicr(mci);
 	if (mci->battery)
 		mod_delayed_work(system_percpu_wq, &mci->window_work, 0);
 out:
@@ -792,6 +893,69 @@ static void mt6360_chrdet_work(struct work_struct *work)
 				     work, struct mt6360_chg_info, chrdet_work);
 
 	mt6360_handle_chrdet_ext_evt(mci);
+}
+
+/*
+ * r8k-usbhub: find the sibling mt6360-tcpc cell's tcpm power supply
+ * ("tcpm-source-psy-<tcpc device>"). The TCPC may probe after the charger,
+ * so retry with a growing delay, for about a minute. Until then (and for
+ * good without a TCPC) the input current and BC1.2 work as without tcpm.
+ */
+static int mt6360_match_tcpc_cell(struct device *dev, const void *data)
+{
+	const struct platform_device *pdev = to_platform_device(dev);
+
+	return pdev->mfd_cell && pdev->mfd_cell->of_compatible &&
+	       !strcmp(pdev->mfd_cell->of_compatible, data);
+}
+
+static void mt6360_tcpm_find_work(struct work_struct *work)
+{
+	struct mt6360_chg_info *mci = container_of(to_delayed_work(work),
+						  struct mt6360_chg_info, tcpm_work);
+	struct power_supply *psy = NULL;
+	struct device *tcpc;
+	char name[64];
+
+	tcpc = device_find_child(mci->dev->parent, "mediatek,mt6360-tcpc",
+				 mt6360_match_tcpc_cell);
+	if (tcpc) {
+		snprintf(name, sizeof(name), "tcpm-source-psy-%s", dev_name(tcpc));
+		put_device(tcpc);
+		psy = power_supply_get_by_name(name);
+	}
+	if (!psy) {
+		if (++mci->tcpm_tries < 40)
+			schedule_delayed_work(&mci->tcpm_work,
+					      msecs_to_jiffies(100 * min(mci->tcpm_tries, 20U)));
+		else
+			dev_warn(mci->dev, "no tcpm power supply: input current from BC1.2 only\n");
+		return;
+	}
+	WRITE_ONCE(mci->tcpm_psy, psy);
+	dev_info(mci->dev, "input current follows %s\n", name);
+	schedule_work(&mci->chrdet_work);
+}
+
+static int mt6360_psy_notifier(struct notifier_block *nb, unsigned long event,
+			       void *data)
+{
+	struct mt6360_chg_info *mci = container_of(nb, struct mt6360_chg_info, psy_nb);
+
+	if (event == PSY_EVENT_PROP_CHANGED && data && data == READ_ONCE(mci->tcpm_psy))
+		schedule_work(&mci->chrdet_work);
+	return NOTIFY_OK;
+}
+
+static void mt6360_tcpm_release(void *data)
+{
+	struct mt6360_chg_info *mci = data;
+
+	power_supply_unreg_notifier(&mci->psy_nb);
+	cancel_delayed_work_sync(&mci->tcpm_work);
+	cancel_work_sync(&mci->chrdet_work);
+	if (mci->tcpm_psy)
+		power_supply_put(mci->tcpm_psy);
 }
 
 static irqreturn_t mt6360_pmu_chrdet_ext_evt_handler(int irq, void *data)
@@ -963,7 +1127,7 @@ static void mt6360_charge_window_work(struct work_struct *work)
 	int ret;
 
 	mutex_lock(&mci->window_lock);
-	ret = mt6360_get_chrdet_ext_stat(mci, &online);
+	ret = mt6360_vbus_online(mci, &online);
 	if (ret)
 		goto out;
 	if (!online) {
@@ -1238,6 +1402,17 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 			return ret;
 		mod_delayed_work(system_percpu_wq, &mci->window_work, 0);
 	}
+
+	/* r8k-usbhub: BC1.2 and the input current follow the TCPC's tcpm supply. */
+	INIT_DELAYED_WORK(&mci->tcpm_work, mt6360_tcpm_find_work);
+	mci->psy_nb.notifier_call = mt6360_psy_notifier;
+	ret = power_supply_reg_notifier(&mci->psy_nb);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "Failed to register psy notifier\n");
+	ret = devm_add_action_or_reset(&pdev->dev, mt6360_tcpm_release, mci);
+	if (ret)
+		return ret;
+	schedule_delayed_work(&mci->tcpm_work, 0);
 	schedule_work(&mci->chrdet_work);
 
 	return 0;
