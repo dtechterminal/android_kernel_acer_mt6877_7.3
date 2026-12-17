@@ -35,9 +35,26 @@
  * re-sets bit 13, the LK fastboot request, so LK enters fastboot. It does
  * not re-arm TOPRGU and does not touch any other reboot, so with a healthy
  * system reboot,bootloader is the one software route back to LK fastboot.
+ *
+ * "reboot,brom" (adb reboot brom) makes the next boot wait in the boot
+ * ROM's USB download mode (0e8d:0003, the pinhole's BROM) for
+ * m3_boot_guard.brom_wait seconds. The MT6877 ROM reads SECURITY_AO
+ * 0x1001a080 at every boot: 0x444C in the high half, bit 0 set and bit 1
+ * clear make it enumerate and wait for the A0 0A 50 05 handshake for bits
+ * 15:2 seconds (at least 3) before it loads the preloader, and it never
+ * clears the register. The stock preloader writes the same register
+ * (platform_safe_mode(): enabled for 5 s at its start, cleared before it
+ * jumps on), so with no computer attached the phone boots normally after
+ * the wait and the request is gone. The restart then ends in the TOPRGU
+ * software reset the preloader's own emergency download uses, ahead of
+ * PSCI (whose reset path in the vendor TF-A is not known to keep
+ * SECURITY_AO). Both hooks are registered whether or not the guard itself
+ * is active. Evidence: dtt-os webflash/tests/test_brom_entry.py on the
+ * private ROM dump.
  */
 #define pr_fmt(fmt) "m3_boot_guard: " fmt
 
+#include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/m3_bisect.h>
@@ -50,6 +67,7 @@
 #include <linux/proc_fs.h>
 #include <linux/reboot.h>
 #include <linux/seq_file.h>
+#include <linux/sizes.h>
 #include <linux/string.h>
 #include <linux/sysctl.h>
 #include <linux/uaccess.h>
@@ -64,6 +82,22 @@
 #define RGU_MODE_KEY	0x22000000U
 #define RGU_LENGTH_31S	((31U << 11) | 8U)
 #define RGU_RELOAD_KEY	0x1971
+#define RGU_SWRST	0x14
+#define RGU_SWRST_KEY	0x1209
+/* The stock preloader's mtk_arch_reset(): IRQ, bit 4 and dual mode off, EXTEN on. */
+#define RGU_MODE_RESET_CLEAR	0x58U
+#define RGU_MODE_EXTEN		BIT(2)
+
+/* SECURITY_AO: the boot ROM's USB download request (see the header). */
+#define SEC_AO_BASE		0x1001a000
+#define SEC_AO_USBDL		0x080
+#define SEC_AO_LOCK_KEY		0x100
+#define SEC_AO_RST_CON		0x108
+#define SEC_AO_LOCK_MAGIC	0xad98
+#define USBDL_MAGIC		0x444c0000U
+#define USBDL_EN		BIT(0)
+#define BROM_WAIT_MIN		3U	/* the ROM waits at least 3 s anyway */
+#define BROM_WAIT_MAX		600U	/* never 0x3fff: the ROM would wait forever */
 
 /* Below the ~31 s single-stage period with margin for scheduling delay. */
 #define KEEPALIVE_MAX	20U
@@ -89,6 +123,10 @@ MODULE_PARM_DESC(noshell, "lab: stop dtt-shell as soon as it runs, so the panel 
 static bool stay;
 module_param(stay, bool, 0444);
 MODULE_PARM_DESC(stay, "a healthy boot stays up: the script sends \"healthy\", which disarms the guard");
+
+static unsigned int brom_wait = 60;
+module_param(brom_wait, uint, 0644);
+MODULE_PARM_DESC(brom_wait, "seconds the boot ROM waits on USB after reboot,brom (3-600)");
 
 static const char init_rc[] =
 	"# Served by the lab m3_boot_guard (diagnostic boot) for androidboot.init_rc.\n"
@@ -436,6 +474,57 @@ static struct notifier_block guard_reboot_nb = {
 	.notifier_call = guard_reboot_notify,
 };
 
+static void __iomem *sec_ao;
+static void __iomem *brom_rgu;
+static bool brom_requested;
+
+/*
+ * reboot,brom: set the boot ROM's USB download request, as the stock
+ * preloader's platform_safe_mode() does (RST_CON bit 0 under the lock key
+ * keeps it across the reset), then let the restart continue.
+ */
+static int brom_reboot_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+	unsigned int wait = clamp(READ_ONCE(brom_wait), BROM_WAIT_MIN, BROM_WAIT_MAX);
+	u32 flag = USBDL_MAGIC | (wait << 2) | USBDL_EN;
+
+	if (action != SYS_RESTART || !data || !sysfs_streq(data, "brom"))
+		return NOTIFY_DONE;
+	writel(SEC_AO_LOCK_MAGIC, sec_ao + SEC_AO_LOCK_KEY);
+	writel(readl(sec_ao + SEC_AO_RST_CON) | BIT(0), sec_ao + SEC_AO_RST_CON);
+	writel(0, sec_ao + SEC_AO_LOCK_KEY);
+	writel(flag, sec_ao + SEC_AO_USBDL);
+	pr_emerg("restart (brom): USB download request %#010x for %u s, reads back %#010x\n",
+		 flag, wait, readl(sec_ao + SEC_AO_USBDL));
+	WRITE_ONCE(brom_requested, true);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block brom_reboot_nb = {
+	.notifier_call = brom_reboot_notify,
+	.priority = -1,	/* after the guard's own notifier */
+};
+
+/* reboot,brom only: the preloader's TOPRGU software reset, before PSCI (129). */
+static int brom_restart(struct notifier_block *nb, unsigned long action, void *data)
+{
+	u32 mode;
+
+	if (!READ_ONCE(brom_requested) || !brom_rgu)
+		return NOTIFY_DONE;
+	mode = readl(brom_rgu + RGU_MODE) & 0x00ffffffU & ~RGU_MODE_RESET_CLEAR;
+	writel(RGU_MODE_KEY | mode | RGU_MODE_EXTEN, brom_rgu + RGU_MODE);
+	writel(RGU_SWRST_KEY, brom_rgu + RGU_SWRST);
+	mdelay(100);
+	pr_emerg("restart (brom): no TOPRGU reset after 100 ms; PSCI follows\n");
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block brom_restart_nb = {
+	.notifier_call = brom_restart,
+	.priority = 192,
+};
+
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 6, 0)
 static const struct file_operations guard_fops = {
 	.open = guard_open,
@@ -491,6 +580,14 @@ static int __init m3_boot_guard_init(void)
 	np = of_find_compatible_node(NULL, NULL, "mediatek,toprgu");
 	if (!np)
 		return -ENODEV;
+	sec_ao = ioremap(SEC_AO_BASE, SZ_4K);
+	brom_rgu = of_iomap(np, 0);
+	if (sec_ao && brom_rgu) {
+		register_reboot_notifier(&brom_reboot_nb);
+		register_restart_handler(&brom_restart_nb);
+	} else {
+		pr_err("cannot map SECURITY_AO or TOPRGU; reboot,brom unavailable\n");
+	}
 	rgu = of_iomap(np, 0);
 	of_node_put(np);
 	if (!rgu)
