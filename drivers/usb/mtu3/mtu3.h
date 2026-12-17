@@ -475,6 +475,7 @@ void mtu3_gadget_resume(struct mtu3 *mtu);
 void mtu3_gadget_disconnect(struct mtu3 *mtu);
 void mtu3_host_hold(struct mtu3 *mtu, bool hold, const char *why);
 void mtu3_resume_grace(struct mtu3 *mtu);
+bool mtu3_host_hold_blocks_suspend(struct mtu3 *mtu);
 
 irqreturn_t mtu3_ep0_isr(struct mtu3 *mtu);
 extern const struct usb_ep_ops mtu3_ep0_ops;

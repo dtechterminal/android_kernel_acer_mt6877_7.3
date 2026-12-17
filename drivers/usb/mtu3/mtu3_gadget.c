@@ -487,6 +487,8 @@ static int mtu3_gadget_set_self_powered(struct usb_gadget *gadget,
 	return 0;
 }
 
+static void mtu3_host_drop_soft(struct mtu3 *mtu, const char *why);
+
 static int mtu3_gadget_pullup(struct usb_gadget *gadget, int is_on)
 {
 	struct mtu3 *mtu = gadget_to_mtu3(gadget);
@@ -508,6 +510,8 @@ static int mtu3_gadget_pullup(struct usb_gadget *gadget, int is_on)
 		mtu->softconnect = is_on;
 		mtu3_dev_on_off(mtu, is_on);
 	}
+	if (!is_on)
+		mtu3_host_drop_soft(mtu, "gadget pull-up off");
 
 	spin_unlock_irqrestore(&mtu->lock, flags);
 	pm_runtime_put(mtu->dev);
@@ -560,6 +564,7 @@ static void stop_activity(struct mtu3 *mtu)
 		mtu->softconnect = 0;
 		mtu3_dev_on_off(mtu, 0);
 	}
+	mtu3_host_drop_soft(mtu, "gadget stop");
 
 	/*
 	 * killing any outstanding requests will quiesce the driver;
@@ -712,11 +717,23 @@ static void mtu3_gadget_init_eps(struct mtu3 *mtu)
  * something else wakes it (r7p, 2026-12-12 18:12-18:26: adb gone for 14
  * minutes in s2idle). Like stock, stay awake while a host uses the link:
  *  - held from link up (bus reset at a known speed; only a host does that,
- *    a wall charger never brings the link up), and again on bus resume;
- *  - released on disconnect, link down and bus suspend. On the M3 VBUS is
+ *    a wall charger never brings the link up), and again on bus resume and
+ *    on a bus reset of a link that was up;
+ *  - kept across a bus reset (r8k-usbwake): a reset proves a host is there.
+ *    The link-speed interrupt and the reset interrupt arrive in the same
+ *    mtu3_irq pass and EP_CTRL (link up) is handled before MAC2/MAC3
+ *    (reset), so before r8k-usbwake the reset's disconnect report dropped
+ *    the hold ~15 us after link up on every enumeration (r7r..r8k);
+ *  - released on link down, VBUS fall and bus suspend. On the M3 VBUS is
  *    forced valid (mediatek,force-vbus), so an unplug shows up as a bus
  *    suspend (no SOFs), not as a disconnect; a host that suspends its port
- *    releases it too.
+ *    releases it too;
+ *  - released when the gadget itself drops D+ (pull-up off, UDC stop), with
+ *    resume_grace_ms of grace so an adbd/configfs rebind can come back and
+ *    be enumerated before the next suspend; a gadget left unbound cannot
+ *    pin the phone awake after an unplug it would never see;
+ *  - while held, system suspend is refused before the soft disconnect
+ *    (ssusb_gadget_suspend), so a forced suspend never drops the host link.
  *  - after each system resume, mtu3_usb_resume keeps the system up for
  *    resume_grace_ms so a host (e.g. the one whose attach woke us through the
  *    TCPC interrupt) can enumerate the gadget before the next suspend.
@@ -752,6 +769,45 @@ void mtu3_resume_grace(struct mtu3 *mtu)
 
 	if (mtu->resume_ws && ms && READ_ONCE(host_wakelock))
 		pm_wakeup_ws_event(mtu->resume_ws, ms, false);
+}
+
+/*
+ * r8k-usbwake: the gadget dropped D+ itself (pull-up off, UDC stop), so no
+ * host link is left to wait for; keep resume_grace_ms for a rebind. Called
+ * with mtu->lock held.
+ */
+static void mtu3_host_drop_soft(struct mtu3 *mtu, const char *why)
+{
+	if (!mtu->host_held)
+		return;
+	mtu3_host_hold(mtu, false, why);
+	mtu3_resume_grace(mtu);
+}
+
+/*
+ * r8k-usbwake: system suspend soft-disconnects the gadget. While a host has
+ * the link (hold set), refuse instead: that is the case the hold exists
+ * for, and a suspend attempt here would cost the host its link (adb, USB
+ * tethering) whether the suspend then succeeds or not. A hold left over
+ * after host_wakelock was turned off is released. Process context.
+ */
+bool mtu3_host_hold_blocks_suspend(struct mtu3 *mtu)
+{
+	unsigned long flags;
+	bool busy = false;
+
+	spin_lock_irqsave(&mtu->lock, flags);
+	if (mtu->host_held) {
+		if (READ_ONCE(host_wakelock))
+			busy = true;
+		else
+			mtu3_host_hold(mtu, false, "host_wakelock off");
+	}
+	spin_unlock_irqrestore(&mtu->lock, flags);
+
+	if (busy)
+		dev_info(mtu->dev, "USB host has the link: system suspend refused (mtu3_usb_host held)\n");
+	return busy;
 }
 
 int mtu3_gadget_setup(struct mtu3 *mtu)
@@ -811,11 +867,16 @@ void mtu3_gadget_suspend(struct mtu3 *mtu)
 	}
 }
 
-/* called when VBUS drops below session threshold, and in other cases */
-void mtu3_gadget_disconnect(struct mtu3 *mtu)
+/*
+ * Report a disconnect to the gadget driver. @host_gone: the link is really
+ * gone (link down, VBUS fall), so the host hold goes too; a bus reset reports
+ * a disconnect with the host still there and keeps it (r8k-usbwake).
+ */
+static void __mtu3_gadget_disconnect(struct mtu3 *mtu, bool host_gone)
 {
 	dev_dbg(mtu->dev, "gadget DISCONNECT\n");
-	mtu3_host_hold(mtu, false, "disconnect");
+	if (host_gone)
+		mtu3_host_hold(mtu, false, "disconnect");
 	if (mtu->async_callbacks && mtu->gadget_driver && mtu->gadget_driver->disconnect) {
 		spin_unlock(&mtu->lock);
 		mtu->gadget_driver->disconnect(&mtu->g);
@@ -826,13 +887,29 @@ void mtu3_gadget_disconnect(struct mtu3 *mtu)
 	usb_gadget_set_state(&mtu->g, USB_STATE_NOTATTACHED);
 }
 
+/* called when the link goes down (unknown speed) */
+void mtu3_gadget_disconnect(struct mtu3 *mtu)
+{
+	__mtu3_gadget_disconnect(mtu, true);
+}
+
+/* a bus reset (U2 reset, U3 hot/warm reset): only a host drives one */
 void mtu3_gadget_reset(struct mtu3 *mtu)
 {
 	dev_dbg(mtu->dev, "gadget RESET\n");
 
+	/*
+	 * r8k-usbwake: a reset of a link that was up (e.g. a host waking from
+	 * a bus suspend) takes the hold back; at the first enumeration the
+	 * link-up interrupt, handled earlier in the same mtu3_irq pass, took
+	 * it already.
+	 */
+	if (mtu->connected)
+		mtu3_host_hold(mtu, true, "bus reset");
+
 	/* report disconnect, if we didn't flush EP state */
 	if (mtu->g.speed != USB_SPEED_UNKNOWN)
-		mtu3_gadget_disconnect(mtu);
+		__mtu3_gadget_disconnect(mtu, false);
 	else
 		mtu3_state_reset(mtu);
 }

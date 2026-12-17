@@ -756,6 +756,11 @@ static irqreturn_t mtu3_u3_ltssm_isr(struct mtu3 *mtu)
 	if (ltssm & VBUS_FALL_INTR) {
 		mtu3_ss_func_set(mtu, false);
 		mtu3_gadget_reset(mtu);
+		/*
+		 * r8k-usbwake: VBUS session end, unlike a bus reset, ends the
+		 * host link (after the reset, which keeps or takes the hold).
+		 */
+		mtu3_host_hold(mtu, false, "VBUS fall");
 	}
 
 	if (ltssm & VBUS_RISE_INTR)
@@ -1047,20 +1052,17 @@ int ssusb_gadget_suspend(struct ssusb_mtk *ssusb, pm_message_t msg)
 	if (mtu->connected && PMSG_IS_AUTO(msg))
 		return -EBUSY;
 
+	/*
+	 * r8k-usbwake: never soft-disconnect a host that has the link. With
+	 * wakeup_count (Android) the hold already stops suspend before this
+	 * callback; this catches a forced suspend (state written directly).
+	 */
+	if (!PMSG_IS_AUTO(msg) && mtu3_host_hold_blocks_suspend(mtu))
+		return -EBUSY;
+
 	/* Perform soft disconnect for system suspend */
 	if (mtu->softconnect && !PMSG_IS_AUTO(msg))
 		mtu3_dev_on_off(mtu, 0);
-	/*
-	 * r7r: the link is gone now; a forced suspend (state written directly,
-	 * no wakeup_count) must not leave the host hold set across it.
-	 */
-	if (!PMSG_IS_AUTO(msg)) {
-		unsigned long flags;
-
-		spin_lock_irqsave(&mtu->lock, flags);
-		mtu3_host_hold(mtu, false, "system suspend");
-		spin_unlock_irqrestore(&mtu->lock, flags);
-	}
 
 	mtu3_dev_suspend(mtu);
 	synchronize_irq(mtu->irq);
