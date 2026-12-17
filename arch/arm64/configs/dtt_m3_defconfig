@@ -537,6 +537,20 @@ CONFIG_IP6_NF_MATCH_RPFILTER=y
 CONFIG_USB_NET_CDC_EEM=y
 CONFIG_USB_NET_AQC111=y
 CONFIG_USB_RTL8150=y
+# r8k-usbhub: USB Ethernet in hubs and docks, and phones tethered over USB as an uplink,
+# all built in like the drivers above (D17/D28/D89 eth* roles). AX88772/AX88178
+# (USB_NET_AX8817X) is already on as a USBNET default; RTL8153/8156/8157 come with
+# USB_RTL8152 and CDC NCM.
+CONFIG_USB_LAN78XX=y
+CONFIG_USB_NET_SMSC75XX=y
+CONFIG_USB_NET_SMSC95XX=y
+CONFIG_USB_NET_DM9601=y
+CONFIG_USB_NET_SR9700=y
+CONFIG_USB_NET_SR9800=y
+CONFIG_USB_NET_MCS7830=y
+CONFIG_USB_NET_CH9200=y
+CONFIG_USB_NET_RNDIS_HOST=y
+CONFIG_USB_IPHETH=y
 
 # r8f: lab options the r8f lab .config had and this release defconfig leaves out (diff of
 # out/dtt-r8f/kernel/cpufreq/config against this file's output; everything else in that
