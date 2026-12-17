@@ -456,6 +456,23 @@ enum aug_req_type {
 	PD_SPR_AVS,
 };
 
+/*
+ * r8k-usbhub: a USB-C hub with a charger in it is the power source, and a PD
+ * source starts as the data host (DFP). Hubs normally ask for a data role swap
+ * so that the phone or laptop becomes the host; some never do, which leaves
+ * the M3 a device facing the hub's upstream port. When the port is sink and
+ * data device with an explicit contract, the partner can swap data roles
+ * (Source_Capabilities DRD bit) and its Discover Identity (PD 3.0, which lets
+ * a UFP ask) says it is not capable of being a USB host, tcpm asks for the
+ * host role itself, hub_host_ms (2000) after the port last settled in
+ * SNK_READY. A PC, Mac or phone sets the USB host bit in its ID header, so it
+ * is never asked; a partner whose identity stays unknown (PD 2.0, no answer)
+ * is not asked either. Once per attach or hard reset; 0 turns it off.
+ */
+static unsigned int hub_host_ms = 2000;
+module_param(hub_host_ms, uint, 0644);
+MODULE_PARM_DESC(hub_host_ms, "as PD sink and data device, ask a partner that is not a USB host for the host role after this quiet time (0 = off)");
+
 struct tcpm_port {
 	struct device *dev;
 
@@ -537,6 +554,10 @@ struct tcpm_port {
 	struct kthread_work vdm_state_machine;
 	struct hrtimer enable_frs_timer;
 	struct kthread_work enable_frs;
+	/* r8k-usbhub: ask a non-host power source for the host role */
+	struct delayed_work hub_host_work;
+	unsigned int hub_host_checks;
+	bool hub_host_tried;
 	struct hrtimer vdm_discovery_timer;
 	struct kthread_work vdm_discovery_work;
 	bool state_machine_running;
@@ -5156,6 +5177,10 @@ static void tcpm_reset_port(struct tcpm_port *port)
 	port->attached = false;
 	port->pd_capable = false;
 	port->pps_data.supported = false;
+	/* r8k-usbhub: the work rechecks the state under port->lock. */
+	cancel_delayed_work(&port->hub_host_work);
+	port->hub_host_tried = false;
+	port->hub_host_checks = 0;
 	tcpm_set_partner_usb_comm_capable(port, false);
 
 	/*
@@ -5997,6 +6022,11 @@ static void run_state_machine(struct tcpm_port *port)
 		tcpm_typec_connect(port);
 		if (port->pd_capable && port->source_caps[0] & PDO_FIXED_DUAL_ROLE)
 			mod_enable_frs_delayed_work(port, 0);
+		/* r8k-usbhub: re-armed on every return here, so it runs once things are quiet. */
+		if (port->data_role == TYPEC_DEVICE && !port->hub_host_tried &&
+		    READ_ONCE(hub_host_ms))
+			mod_delayed_work(system_long_wq, &port->hub_host_work,
+					 msecs_to_jiffies(READ_ONCE(hub_host_ms)));
 		tcpm_aug_supply_req_complete(port, port->aug_supply_req_status);
 
 		if (port->ams != NONE_AMS)
@@ -6072,6 +6102,9 @@ static void run_state_machine(struct tcpm_port *port)
 		break;
 	case HARD_RESET_START:
 		port->sink_cap_done = false;
+		/* r8k-usbhub: a sink hard reset puts the data role back to device. */
+		port->hub_host_tried = false;
+		port->hub_host_checks = 0;
 		if (port->tcpc->enable_frs)
 			port->tcpc->enable_frs(port->tcpc, false);
 		port->hard_reset_count++;
@@ -7500,6 +7533,61 @@ swap_unlock:
 	return ret;
 }
 
+#define TCPM_HUB_HOST_RECHECKS	5
+
+static void tcpm_hub_host_work(struct work_struct *work)
+{
+	struct tcpm_port *port = container_of(to_delayed_work(work), struct tcpm_port,
+					      hub_host_work);
+	u32 idh;
+	int ret;
+
+	mutex_lock(&port->lock);
+	if (port->hub_host_tried || port->state != SNK_READY ||
+	    port->data_role != TYPEC_DEVICE || port->pwr_role != TYPEC_SINK ||
+	    port->typec_caps.data != TYPEC_PORT_DRD || !port->pd_capable ||
+	    !port->explicit_contract)
+		goto unlock;
+
+	if (!(port->source_caps[0] & PDO_FIXED_DATA_SWAP)) {
+		port->hub_host_tried = true;
+		dev_info(port->dev, "hub host: the power source cannot swap data roles, staying device\n");
+		goto unlock;
+	}
+
+	idh = port->partner_ident.id_header;
+	if (!idh) {
+		if (port->vdm_discovery_state != VDM_DISCOVERY_COMPLETE &&
+		    port->hub_host_checks++ < TCPM_HUB_HOST_RECHECKS) {
+			mod_delayed_work(system_long_wq, &port->hub_host_work,
+					 msecs_to_jiffies(1000));
+			goto unlock;
+		}
+		port->hub_host_tried = true;
+		dev_info(port->dev, "hub host: power source identity unknown (%s), staying device\n",
+			 pd_rev[port->negotiated_rev]);
+		goto unlock;
+	}
+
+	port->hub_host_tried = true;
+	if (PD_IDH_HOST_SUPP(idh)) {
+		dev_info(port->dev, "hub host: the power source is a USB host (id header %08x), staying device\n",
+			 idh);
+		goto unlock;
+	}
+
+	tcpm_log_force(port, "hub host: partner id header %08x is not a USB host, requesting DR_Swap",
+		       idh);
+	mutex_unlock(&port->lock);
+	ret = tcpm_dr_set(port->typec_port, TYPEC_HOST);
+	dev_info(port->dev, "hub host: power source id header %08x (UFP type %u) is not a USB host: data role swap to host %s (%d)\n",
+		 idh, PD_IDH_PTYPE(idh), ret ? "failed" : "done", ret);
+	return;
+
+unlock:
+	mutex_unlock(&port->lock);
+}
+
 static int tcpm_pr_set(struct typec_port *p, enum typec_role role)
 {
 	struct tcpm_port *port = typec_get_drvdata(p);
@@ -8877,6 +8965,7 @@ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
 	kthread_init_work(&port->vdm_state_machine, vdm_state_machine_work);
 	kthread_init_work(&port->event_work, tcpm_pd_event_handler);
 	kthread_init_work(&port->enable_frs, tcpm_enable_frs_work);
+	INIT_DELAYED_WORK(&port->hub_host_work, tcpm_hub_host_work);
 	kthread_init_work(&port->vdm_discovery_work, tcpm_vdm_discovery_work);
 	hrtimer_setup(&port->state_machine_timer, state_machine_timer_handler, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_REL);
@@ -8977,6 +9066,7 @@ void tcpm_unregister_port(struct tcpm_port *port)
 	int i;
 
 	port->registered = false;
+	cancel_delayed_work_sync(&port->hub_host_work);
 	kthread_destroy_worker(port->wq);
 	port->wq = NULL;
 
