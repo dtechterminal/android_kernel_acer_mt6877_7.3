@@ -7,7 +7,10 @@
  * Author: Chunfeng Yun <chunfeng.yun@mediatek.com>
  */
 
+#include <linux/moduleparam.h>
+#include <linux/phy/phy.h>
 #include <linux/string_choices.h>
+#include <linux/usb.h>
 #include "mtu3.h"
 #include "mtu3_dr.h"
 #include "mtu3_debug.h"
@@ -18,6 +21,103 @@
 static inline struct ssusb_mtk *otg_sx_to_ssusb(struct otg_switch_mtk *otg_sx)
 {
 	return container_of(otg_sx, struct ssusb_mtk, otg_switch);
+}
+
+/*
+ * r8k-usbhub: the M3 as USB host through a hub (Ethernet uplink or downlink,
+ * with or without a charger in the hub). The Type-C port (tcpm) drives the
+ * role switch; three things are added on top of the upstream OTG switch.
+ *
+ * 1. Host mode keeps the system awake while a USB device is attached, like
+ *    the gadget's mtu3_usb_host for a USB host: s2idle would suspend the bus
+ *    and stop the dongle's traffic. Wakeup source mtu3_otg_host, counted from
+ *    the USB core's device add/remove notifications for this controller, so
+ *    host mode with nothing attached does not hold it.
+ *    mtu3.otg_host_wakelock=0 turns it off.
+ *
+ * 2. The U2 PHY's ID follows the role (phy_set_mode). M3_USB_DEVICE_CONNECT
+ *    forces the PHY session and ID to "device" at probe (m3_lab_usb_start);
+ *    host mode needs the ID at host, as the tphy driver's set_mode does.
+ *
+ * 3. Host fallback. A pass-through hub with a charger is the power source, so
+ *    the port attaches as sink and data device. A PD hub normally swaps data
+ *    roles (tcpm accepts, and asks for one itself when the hub says it is not
+ *    a USB host). A hub without PD, or one that never swaps, leaves the M3 a
+ *    device facing the hub's upstream port, which is also a device. If no USB
+ *    host brings the gadget link up within mtu3.host_fallback_ms (4000) of the
+ *    gadget pulling up D+, the partner is not a host, so the controller goes
+ *    to host mode while staying sink; with no USB device enumerated within
+ *    mtu3.host_fallback_hold_ms (6000) it goes back to device until the next
+ *    attach. A PC or Mac enumerates the gadget well inside the window, so it
+ *    never sees this. Both sides being hosts is electrically harmless (no
+ *    pull-ups, and VBUS stays with the port partner). host_fallback_ms=0
+ *    turns it off.
+ */
+static bool otg_host_wakelock = true;
+module_param(otg_host_wakelock, bool, 0644);
+MODULE_PARM_DESC(otg_host_wakelock, "stay awake in host mode while a USB device is attached (default on)");
+static unsigned int host_fallback_ms = 4000;
+module_param(host_fallback_ms, uint, 0644);
+MODULE_PARM_DESC(host_fallback_ms, "as a powered data device, go host when no USB host enumerates the gadget within this time (0 = off)");
+static unsigned int host_fallback_hold_ms = 6000;
+module_param(host_fallback_hold_ms, uint, 0644);
+MODULE_PARM_DESC(host_fallback_hold_ms, "fallback host mode with no USB device after this time goes back to device");
+
+static void ssusb_otg_host_ws_update(struct ssusb_mtk *ssusb)
+{
+	struct otg_switch_mtk *otg_sx = &ssusb->otg_switch;
+	unsigned long flags;
+	bool hold;
+
+	if (!otg_sx->host_ws)
+		return;
+	spin_lock_irqsave(&otg_sx->ws_lock, flags);
+	hold = ssusb->is_host && otg_sx->usb_devices > 0 &&
+	       READ_ONCE(otg_host_wakelock);
+	if (hold != otg_sx->host_ws_held) {
+		otg_sx->host_ws_held = hold;
+		if (hold)
+			__pm_stay_awake(otg_sx->host_ws);
+		else
+			__pm_relax(otg_sx->host_ws);
+		dev_info(ssusb->dev, "host mode, %d USB device(s): %s wakeup source mtu3_otg_host\n",
+			 otg_sx->usb_devices, hold ? "holding" : "released");
+	}
+	spin_unlock_irqrestore(&otg_sx->ws_lock, flags);
+}
+
+static int ssusb_usb_notify(struct notifier_block *nb, unsigned long action,
+			    void *data)
+{
+	struct otg_switch_mtk *otg_sx = container_of(nb, struct otg_switch_mtk, usb_nb);
+	struct ssusb_mtk *ssusb = otg_sx_to_ssusb(otg_sx);
+	struct usb_device *udev = data;
+	struct device *hc = udev->bus ? udev->bus->controller : NULL;
+	unsigned long flags;
+
+	if (action != USB_DEVICE_ADD && action != USB_DEVICE_REMOVE)
+		return NOTIFY_DONE;
+	/* Root hubs do not count; only devices behind this controller's xHCI. */
+	if (!udev->parent || !hc || hc->parent != ssusb->dev)
+		return NOTIFY_DONE;
+
+	spin_lock_irqsave(&otg_sx->ws_lock, flags);
+	if (action == USB_DEVICE_ADD)
+		otg_sx->usb_devices++;
+	else if (otg_sx->usb_devices > 0)
+		otg_sx->usb_devices--;
+	spin_unlock_irqrestore(&otg_sx->ws_lock, flags);
+	ssusb_otg_host_ws_update(ssusb);
+
+	return NOTIFY_OK;
+}
+
+static void ssusb_phy_role(struct ssusb_mtk *ssusb, enum phy_mode mode)
+{
+	int i;
+
+	for (i = 0; i < ssusb->num_phys; i++)
+		phy_set_mode(ssusb->phys[i], mode);
 }
 
 static void toggle_opstate(struct ssusb_mtk *ssusb)
@@ -151,17 +251,26 @@ static void ssusb_mode_sw_work(struct work_struct *work)
 	pm_runtime_get_sync(ssusb->dev);
 
 	switch (desired_role) {
-	case USB_ROLE_HOST:
+	case USB_ROLE_HOST: {
+		unsigned long flags;
+
 		ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_HOST);
 		mtu3_stop(mtu);
+		/* r8k-usbhub: no USB host has the gadget link any more. */
+		spin_lock_irqsave(&mtu->lock, flags);
+		mtu3_host_hold(mtu, false, "host mode");
+		spin_unlock_irqrestore(&mtu->lock, flags);
+		ssusb_phy_role(ssusb, PHY_MODE_USB_HOST);
 		switch_port_to_host(ssusb);
 		ssusb_set_vbus(otg_sx, 1);
 		ssusb->is_host = true;
 		break;
+	}
 	case USB_ROLE_DEVICE:
 		ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_DEVICE);
 		ssusb->is_host = false;
 		ssusb_set_vbus(otg_sx, 0);
+		ssusb_phy_role(ssusb, PHY_MODE_USB_DEVICE);
 		switch_port_to_device(ssusb);
 		mtu3_start(mtu);
 		break;
@@ -169,6 +278,8 @@ static void ssusb_mode_sw_work(struct work_struct *work)
 	default:
 		dev_err(ssusb->dev, "invalid role\n");
 	}
+	dev_info(ssusb->dev, "role %s\n", usb_role_string(desired_role));
+	ssusb_otg_host_ws_update(ssusb);
 	pm_runtime_put(ssusb->dev);
 }
 
@@ -258,12 +369,94 @@ void ssusb_set_force_mode(struct ssusb_mtk *ssusb,
 	mtu3_writel(ssusb->ippc_base, SSUSB_U2_CTRL(0), value);
 }
 
+static void ssusb_host_fallback_work(struct work_struct *work)
+{
+	struct otg_switch_mtk *otg_sx = container_of(to_delayed_work(work),
+						     struct otg_switch_mtk, fb_work);
+	struct ssusb_mtk *ssusb = otg_sx_to_ssusb(otg_sx);
+	struct mtu3 *mtu = ssusb->u3d;
+	unsigned int wait = READ_ONCE(host_fallback_ms);
+	unsigned long due;
+
+	mutex_lock(&otg_sx->fb_lock);
+	if (!wait || !mtu || otg_sx->sw_role != USB_ROLE_DEVICE)
+		goto out;
+
+	switch (otg_sx->fb_state) {
+	case M3_FB_IDLE:
+		if (READ_ONCE(otg_sx->host_seen) || mtu->connected) {
+			otg_sx->fb_state = M3_FB_DONE;
+			break;
+		}
+		if (!mtu->is_active || !mtu->softconnect) {
+			/* No D+ pull-up yet (gadget not bound): no host could see us. */
+			otg_sx->fb_active_at = 0;
+			mod_delayed_work(system_freezable_wq, &otg_sx->fb_work, HZ);
+			break;
+		}
+		if (!otg_sx->fb_active_at) {
+			otg_sx->fb_active_at = jiffies | 1;
+			mod_delayed_work(system_freezable_wq, &otg_sx->fb_work,
+					 msecs_to_jiffies(wait));
+			break;
+		}
+		due = otg_sx->fb_active_at + msecs_to_jiffies(wait);
+		if (time_before(jiffies, due)) {
+			mod_delayed_work(system_freezable_wq, &otg_sx->fb_work,
+					 due - jiffies);
+			break;
+		}
+		dev_info(ssusb->dev, "powered by the port partner and no USB host enumerated the gadget in %u ms: host mode (pass-through hub without a data role swap)\n",
+			 wait);
+		otg_sx->fb_state = M3_FB_HOST;
+		ssusb_set_mode(otg_sx, USB_ROLE_HOST);
+		mod_delayed_work(system_freezable_wq, &otg_sx->fb_work,
+				 msecs_to_jiffies(READ_ONCE(host_fallback_hold_ms)));
+		break;
+	case M3_FB_HOST:
+		if (READ_ONCE(otg_sx->usb_devices) > 0) {
+			dev_info(ssusb->dev, "fallback host mode: %d USB device(s), staying host until the partner detaches\n",
+				 READ_ONCE(otg_sx->usb_devices));
+			break;
+		}
+		dev_info(ssusb->dev, "fallback host mode found no USB device: device mode until the next attach\n");
+		otg_sx->fb_state = M3_FB_DONE;
+		ssusb_set_mode(otg_sx, USB_ROLE_DEVICE);
+		break;
+	case M3_FB_DONE:
+		break;
+	}
+out:
+	mutex_unlock(&otg_sx->fb_lock);
+}
+
 static int ssusb_role_sw_set(struct usb_role_switch *sw, enum usb_role role)
 {
 	struct ssusb_mtk *ssusb = usb_role_switch_get_drvdata(sw);
 	struct otg_switch_mtk *otg_sx = &ssusb->otg_switch;
 
-	ssusb_set_mode(otg_sx, role);
+	mutex_lock(&otg_sx->fb_lock);
+	/*
+	 * r8k-usbhub: tcpm sets the same role again on several transitions
+	 * (hard reset, contract); only a new attach as data device restarts
+	 * the host fallback, and a repeat must not undo a running fallback.
+	 */
+	if (role != otg_sx->sw_role) {
+		otg_sx->sw_role = role;
+		otg_sx->fb_state = M3_FB_IDLE;
+		otg_sx->fb_active_at = 0;
+		ssusb_set_mode(otg_sx, role);
+		if (role == USB_ROLE_DEVICE && READ_ONCE(host_fallback_ms)) {
+			WRITE_ONCE(otg_sx->host_seen, false);
+			mod_delayed_work(system_freezable_wq, &otg_sx->fb_work,
+					 msecs_to_jiffies(READ_ONCE(host_fallback_ms)));
+		} else {
+			cancel_delayed_work(&otg_sx->fb_work);
+		}
+	} else if (otg_sx->fb_state != M3_FB_HOST) {
+		ssusb_set_mode(otg_sx, role);
+	}
+	mutex_unlock(&otg_sx->fb_lock);
 
 	return 0;
 }
@@ -311,6 +504,18 @@ int ssusb_otg_switch_init(struct ssusb_mtk *ssusb)
 	int ret = 0;
 
 	INIT_WORK(&otg_sx->dr_work, ssusb_mode_sw_work);
+	spin_lock_init(&otg_sx->ws_lock);
+	mutex_init(&otg_sx->fb_lock);
+	INIT_DELAYED_WORK(&otg_sx->fb_work, ssusb_host_fallback_work);
+	otg_sx->sw_role = USB_ROLE_NONE;
+
+	if (otg_sx->role_sw_used && !otg_sx->manual_drd_enabled) {
+		otg_sx->host_ws = wakeup_source_register(ssusb->dev, "mtu3_otg_host");
+		if (!otg_sx->host_ws)
+			dev_warn(ssusb->dev, "no wakeup source mtu3_otg_host\n");
+		otg_sx->usb_nb.notifier_call = ssusb_usb_notify;
+		usb_register_notify(&otg_sx->usb_nb);
+	}
 
 	if (otg_sx->manual_drd_enabled)
 		ssusb_dr_debugfs_init(ssusb);
@@ -328,4 +533,10 @@ void ssusb_otg_switch_exit(struct ssusb_mtk *ssusb)
 
 	cancel_work_sync(&otg_sx->dr_work);
 	usb_role_switch_unregister(otg_sx->role_sw);
+	cancel_delayed_work_sync(&otg_sx->fb_work);
+	if (otg_sx->usb_nb.notifier_call)
+		usb_unregister_notify(&otg_sx->usb_nb);
+	if (otg_sx->host_ws_held)
+		__pm_relax(otg_sx->host_ws);
+	wakeup_source_unregister(otg_sx->host_ws);
 }

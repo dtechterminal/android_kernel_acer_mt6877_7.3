@@ -422,6 +422,13 @@ static int mtu3_probe(struct platform_device *pdev)
 			dev_err(dev, "failed to initialize host\n");
 			goto gadget_exit;
 		}
+#ifdef CONFIG_M3_USB_DEVICE_CONNECT
+		/*
+		 * r8k-usbhub: the device role needs the same connect settings as
+		 * peripheral-only mode; the role switch flips the U2 PHY ID.
+		 */
+		m3_lab_usb_start(ssusb);
+#endif
 
 		ret = ssusb_otg_switch_init(ssusb);
 		if (ret) {

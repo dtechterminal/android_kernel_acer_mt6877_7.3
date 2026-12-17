@@ -225,6 +225,29 @@ struct otg_switch_mtk {
 	bool role_sw_used;
 	bool is_u3_drd;
 	bool manual_drd_enabled;
+	/*
+	 * r8k-usbhub (M3 OTG through a hub): see mtu3_dr.c.
+	 * @host_ws: wakeup source mtu3_otg_host, held while in host mode with a
+	 *	USB device attached (a hub, an Ethernet dongle).
+	 * @usb_nb, @usb_devices: USB devices on this controller's root hubs.
+	 * @sw_role: the last role the Type-C port asked for (NONE = detached).
+	 * @host_seen: a USB host brought the gadget link up since @sw_role
+	 *	became DEVICE.
+	 * @fb_work, @fb_active_at, @fb_state: host fallback for a power source
+	 *	that is not a USB host (a pass-through hub without PD or without a
+	 *	data role swap); @fb_lock guards the role fields.
+	 */
+	struct wakeup_source *host_ws;
+	bool host_ws_held;
+	struct notifier_block usb_nb;
+	int usb_devices;
+	spinlock_t ws_lock;
+	struct mutex fb_lock;
+	enum usb_role sw_role;
+	bool host_seen;
+	struct delayed_work fb_work;
+	unsigned long fb_active_at;
+	enum { M3_FB_IDLE, M3_FB_HOST, M3_FB_DONE } fb_state;
 };
 
 /**

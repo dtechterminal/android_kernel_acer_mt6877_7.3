@@ -732,6 +732,8 @@ static irqreturn_t mtu3_link_isr(struct mtu3 *mtu)
 		pm_runtime_get(mtu->dev);
 		mtu3_ep0_setup(mtu);
 		mtu3_host_hold(mtu, true, "link up");
+		/* r8k-usbhub: the partner is a USB host, no host fallback. */
+		WRITE_ONCE(mtu->ssusb->otg_switch.host_seen, true);
 	}
 
 	return IRQ_HANDLED;
