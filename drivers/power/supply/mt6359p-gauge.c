@@ -5,6 +5,7 @@
  */
 #include <linux/bitfield.h>
 #include <linux/iio/consumer.h>
+#include <linux/ktime.h>
 #include <linux/math64.h>
 #include <linux/mfd/mt6397/core.h>
 #include <linux/module.h>
@@ -34,8 +35,14 @@
 /* Sample the coulomb counters this often (deferrable, never wakes the CPU). */
 #define MT6359P_ACCOUNT_PERIOD	(15 * 60 * HZ)
 /* Capacity learning: two resting points at least this far apart in SOC. */
-#define MT6359P_LEARN_SPAN	40
+#define MT6359P_LEARN_SPAN	35
 #define MT6359P_LEARN_MAX_UA	500000
+/*
+ * A battery that carried less than this much charge for this long is at rest:
+ * its voltage is the open-circuit voltage, with no load to compensate for.
+ */
+#define MT6359P_REST_UAH	20000
+#define MT6359P_REST_TIME	(30 * 60)
 
 struct mt6359p_gauge {
 	struct power_supply_desc desc;
@@ -68,6 +75,10 @@ struct mt6359p_gauge {
 	int anchor_soc;
 	s64 anchor_car;
 	int full_uah;
+	/* The current rest: when it began, and the coulomb counter then. */
+	bool resting;
+	time64_t rest_since;
+	s64 rest_car;
 };
 
 struct mt6359p_counters {
@@ -168,8 +179,14 @@ static int mt6359p_read_capacity(struct mt6359p_gauge *gauge,
  * full = |delta CAR| * 100 / |delta SOC|. Estimates outside 50..120 % of the
  * design capacity are dropped; accepted ones are averaged 3:1 into the old
  * value. Called with account_lock held.
+ *
+ * A point at rest is also the best place to measure from, so it replaces an
+ * anchor that did not lead to an estimate. That keeps the anchor at the turning
+ * point of a calibration (60 -> 50 -> 95 %, bypass mode), and sheds the counter
+ * offset that builds up over a long hold.
  */
-static void mt6359p_learn(struct mt6359p_gauge *gauge, int soc, s64 car_uah)
+static void mt6359p_learn(struct mt6359p_gauge *gauge, int soc, s64 car_uah,
+			  bool rested)
 {
 	int span;
 	s64 moved, estimate;
@@ -181,8 +198,13 @@ static void mt6359p_learn(struct mt6359p_gauge *gauge, int soc, s64 car_uah)
 		return;
 	}
 	span = gauge->anchor_soc - soc;
-	if (abs(span) < MT6359P_LEARN_SPAN)
+	if (abs(span) < MT6359P_LEARN_SPAN) {
+		if (rested) {
+			gauge->anchor_soc = soc;
+			gauge->anchor_car = car_uah;
+		}
 		return;
+	}
 	moved = gauge->anchor_car - car_uah;
 	gauge->anchor_soc = soc;
 	gauge->anchor_car = car_uah;
@@ -198,6 +220,18 @@ static void mt6359p_learn(struct mt6359p_gauge *gauge, int soc, s64 car_uah)
 		 estimate, abs(span), gauge->full_uah);
 }
 
+/* Called with account_lock held. */
+static bool mt6359p_rested(struct mt6359p_gauge *gauge, s64 car_uah, time64_t now)
+{
+	if (!gauge->resting || abs(car_uah - gauge->rest_car) > MT6359P_REST_UAH) {
+		gauge->resting = true;
+		gauge->rest_since = now;
+		gauge->rest_car = car_uah;
+		return false;
+	}
+	return now - gauge->rest_since >= MT6359P_REST_TIME;
+}
+
 /*
  * Charge taken out of the battery since the gauge driver started. NCAR is
  * the PMIC's discharge-only counter; the stock kernel instead summed every
@@ -210,6 +244,7 @@ static void mt6359p_account(struct mt6359p_gauge *gauge)
 	struct mt6359p_counters now;
 	s64 ncar_delta, car_delta;
 	int soc = -1;
+	bool rested;
 
 	if (mt6359p_read_counters(gauge, &now, true))
 		return;
@@ -219,8 +254,9 @@ static void mt6359p_account(struct mt6359p_gauge *gauge)
 		soc = -1;
 
 	mutex_lock(&gauge->account_lock);
+	rested = mt6359p_rested(gauge, now.car_uah, ktime_get_boottime_seconds());
 	if (soc >= 0)
-		mt6359p_learn(gauge, soc, now.car_uah);
+		mt6359p_learn(gauge, soc, now.car_uah, rested);
 	if (gauge->sampled) {
 		s64 ncar = abs(now.ncar_uah), last = abs(gauge->last_ncar);
 

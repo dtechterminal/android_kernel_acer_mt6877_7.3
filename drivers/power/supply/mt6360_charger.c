@@ -13,6 +13,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeup.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
@@ -143,6 +144,8 @@ struct mt6360_charge_window {
 	bool held;
 	bool thermal_stop;
 	bool safety_stop;
+	bool drain;	/* charge_drain: bring a too full battery down to stop */
+	bool draining;	/* the input sleeps and the system runs from the battery */
 };
 
 struct mt6360_chg_info {
@@ -161,6 +164,7 @@ struct mt6360_chg_info {
 	struct delayed_work window_work;
 	struct mutex window_lock;
 	struct mt6360_charge_window window;
+	struct wakeup_source *drain_ws;
 	bool policy_blocked;
 	bool restore_chg_en;
 	int requested_ichg_ua;
@@ -1039,6 +1043,11 @@ static int mt6360_chg_init_setting(struct mt6360_chg_info *mci)
 	if (ret)
 		return dev_err_probe(mci->dev, ret,
 				     "%s: Failed to config otg oc to 3A\n", __func__);
+	/* The PMIC keeps FORCE_SLEEP across a warm reset: end a drain that one cut short. */
+	ret = regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL1, MT6360_FSLP_MASK, 0);
+	if (ret)
+		return dev_err_probe(mci->dev, ret,
+				     "%s: Failed to wake the input\n", __func__);
 	return 0;
 }
 
@@ -1062,6 +1071,45 @@ static bool mt6360_charge_window_block(struct mt6360_charge_window *window,
 
 	return !safe || window->thermal_stop || window->safety_stop ||
 	       window->held || (window->stop < 100 && (soc < 0 || soc > 100));
+}
+
+/*
+ * charge_drain (bypass mode). CHG_EN off only stops charging: a battery above
+ * the stop level then stays there for as long as USB is plugged in. With
+ * charge_drain set, put the input to sleep (FORCE_SLEEP) until the battery is
+ * back at the stop level. The kernel decides, not userspace, so that a dead
+ * daemon cannot run the battery down: the drain ends at the stop level (50 or
+ * more), and on any reading it cannot trust, on a low voltage and on a
+ * temperature at which the battery is not to be used hard.
+ * The start margin is above the gauge's +-2 % jitter under load.
+ */
+#define MT6360_DRAIN_MARGIN	4
+#define MT6360_DRAIN_MIN_UV	3600000
+
+static bool mt6360_charge_window_drain(struct mt6360_charge_window *window,
+				       int soc, int temp, int uv, bool valid)
+{
+	if (!window->drain || window->stop == 100 || !valid ||
+	    soc < 0 || soc > 100 || temp < 0 || temp >= 450 ||
+	    uv < MT6360_DRAIN_MIN_UV || soc <= window->stop)
+		window->draining = false;
+	else if (soc >= window->stop + MT6360_DRAIN_MARGIN)
+		window->draining = true;
+	return window->draining;
+}
+
+/* Called with window_lock held. The wakeup source keeps window_work running. */
+static int mt6360_apply_drain(struct mt6360_chg_info *mci, bool drain)
+{
+	int ret;
+
+	ret = regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL1, MT6360_FSLP_MASK,
+				 drain ? MT6360_FSLP_MASK : 0);
+	if (drain && !ret)
+		__pm_stay_awake(mci->drain_ws);
+	else if (!drain)
+		__pm_relax(mci->drain_ws);
+	return ret;
 }
 
 static bool mt6360_charge_hw_safe(struct mt6360_chg_info *mci)
@@ -1121,17 +1169,25 @@ static void mt6360_charge_window_work(struct work_struct *work)
 						  struct mt6360_chg_info,
 						  window_work);
 	union power_supply_propval value;
-	bool online, safe, block, changed;
+	bool online, safe, block, changed, was_draining, draining;
 	int soc = -ENODATA;
 	int temp = 0;
+	int uv = 0;
 	int ret;
 
 	mutex_lock(&mci->window_lock);
+	was_draining = mci->window.draining;
 	ret = mt6360_vbus_online(mci, &online);
 	if (ret)
 		goto out;
 	if (!online) {
 		mci->window.safety_stop = false;
+		if (was_draining) {
+			mci->window.draining = false;
+			ret = mt6360_apply_drain(mci, false);
+			if (ret)
+				goto out;
+		}
 		/*
 		 * Keep ownership and CHG_EN low until conditions are read on
 		 * attach. Every VBUS change requeues this work from the
@@ -1148,19 +1204,38 @@ static void mt6360_charge_window_work(struct work_struct *work)
 					  &value);
 	if (safe)
 		temp = value.intval;
+	if (!power_supply_get_property(mci->battery, POWER_SUPPLY_PROP_VOLTAGE_NOW,
+				       &value))
+		uv = value.intval;
+	draining = mt6360_charge_window_drain(&mci->window, soc, temp, uv, safe);
+	/*
+	 * A sleeping input is not a charge fault: read the charger's own safety
+	 * status only once the input has been awake for a whole pass.
+	 */
 	block = mt6360_charge_window_block(&mci->window, soc, temp,
+					  !draining && !was_draining &&
 					  mt6360_charge_hw_safe(mci) && safe);
 	ret = mt6360_apply_charge_window(mci, block);
+	if (!ret && (draining || was_draining))
+		ret = mt6360_apply_drain(mci, draining);
 	if (ret)
 		goto out;
+	if (draining != was_draining)
+		dev_info(mci->dev, "battery drain %s at %d%% (stop level %d%%)\n",
+			 draining ? "started" : "ended", soc, mci->window.stop);
 
-	changed = mci->policy_blocked != block;
+	changed = mci->policy_blocked != block || draining != was_draining;
 	WRITE_ONCE(mci->policy_blocked, block);
 	mutex_unlock(&mci->window_lock);
 	if (changed)
 		power_supply_changed(mci->psy);
 	goto requeue;
 out:
+	/* Never leave the input asleep on a pass that could not check the battery. */
+	if (ret && mci->window.draining) {
+		mci->window.draining = false;
+		mt6360_apply_drain(mci, false);
+	}
 	mutex_unlock(&mci->window_lock);
 	if (ret)
 		dev_warn_ratelimited(mci->dev, "Charge policy access failed: %d\n", ret);
@@ -1221,9 +1296,41 @@ static DEVICE_ATTR(charge_start_level, 0644, mt6360_charge_level_show,
 static DEVICE_ATTR(charge_stop_level, 0644, mt6360_charge_level_show,
 		   mt6360_charge_level_store);
 
+/* Reads 0 (off), 1 (on) or 2 (on, and draining the battery now); write 0 or 1. */
+static ssize_t charge_drain_show(struct device *dev, struct device_attribute *attr,
+				 char *buf)
+{
+	struct mt6360_chg_info *mci = power_supply_get_drvdata(to_power_supply(dev));
+	int value;
+
+	mutex_lock(&mci->window_lock);
+	value = mci->window.drain ? 1 + mci->window.draining : 0;
+	mutex_unlock(&mci->window_lock);
+	return sysfs_emit(buf, "%d\n", value);
+}
+
+static ssize_t charge_drain_store(struct device *dev, struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct mt6360_chg_info *mci = power_supply_get_drvdata(to_power_supply(dev));
+	bool value;
+	int ret;
+
+	ret = kstrtobool(buf, &value);
+	if (ret)
+		return ret;
+	mutex_lock(&mci->window_lock);
+	mci->window.drain = value;
+	mutex_unlock(&mci->window_lock);
+	mod_delayed_work(system_percpu_wq, &mci->window_work, 0);
+	return count;
+}
+static DEVICE_ATTR_RW(charge_drain);
+
 static struct attribute *mt6360_charge_window_attrs[] = {
 	&dev_attr_charge_start_level.attr,
 	&dev_attr_charge_stop_level.attr,
+	&dev_attr_charge_drain.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(mt6360_charge_window);
@@ -1284,11 +1391,40 @@ static void mt6360_charge_window_validate(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, mt6360_valid_thresholds(75, 101));
 }
 
+static void mt6360_charge_window_drains(struct kunit *test)
+{
+	struct mt6360_charge_window window = { .start = 50, .stop = 60 };
+	const int uv = 4000000;
+
+	/* Off: a full battery stays full, as before. */
+	KUNIT_EXPECT_FALSE(test, mt6360_charge_window_drain(&window, 100, 300, uv, true));
+	window.drain = true;
+	/* Starts a margin above the stop level, ends at it, and does not restart on jitter. */
+	KUNIT_EXPECT_FALSE(test, mt6360_charge_window_drain(&window, 63, 300, uv, true));
+	KUNIT_EXPECT_TRUE(test, mt6360_charge_window_drain(&window, 64, 300, uv, true));
+	KUNIT_EXPECT_TRUE(test, mt6360_charge_window_drain(&window, 61, 300, uv, true));
+	KUNIT_EXPECT_FALSE(test, mt6360_charge_window_drain(&window, 60, 300, uv, true));
+	KUNIT_EXPECT_FALSE(test, mt6360_charge_window_drain(&window, 62, 300, uv, true));
+	/* Every reading it cannot trust ends it. */
+	KUNIT_EXPECT_TRUE(test, mt6360_charge_window_drain(&window, 90, 300, uv, true));
+	KUNIT_EXPECT_FALSE(test, mt6360_charge_window_drain(&window, 90, 300, uv, false));
+	KUNIT_EXPECT_FALSE(test, mt6360_charge_window_drain(&window, -ENODATA, 300, uv, true));
+	KUNIT_EXPECT_FALSE(test, mt6360_charge_window_drain(&window, 101, 300, uv, true));
+	KUNIT_EXPECT_FALSE(test, mt6360_charge_window_drain(&window, 90, -1, uv, true));
+	KUNIT_EXPECT_FALSE(test, mt6360_charge_window_drain(&window, 90, 450, uv, true));
+	KUNIT_EXPECT_FALSE(test, mt6360_charge_window_drain(&window, 90, 300, 3599999, true));
+	KUNIT_EXPECT_FALSE(test, mt6360_charge_window_drain(&window, 90, 300, 0, true));
+	/* No stop level, no drain. */
+	window.stop = 100;
+	KUNIT_EXPECT_FALSE(test, mt6360_charge_window_drain(&window, 100, 300, uv, true));
+}
+
 static struct kunit_case mt6360_charge_window_cases[] = {
 	KUNIT_CASE(mt6360_charge_window_hysteresis),
 	KUNIT_CASE(mt6360_charge_window_safety),
 	KUNIT_CASE(mt6360_charge_window_disable),
 	KUNIT_CASE(mt6360_charge_window_validate),
+	KUNIT_CASE(mt6360_charge_window_drains),
 	{}
 };
 
@@ -1299,6 +1435,31 @@ static struct kunit_suite mt6360_charge_window_test_suite = {
 
 kunit_test_suite(mt6360_charge_window_test_suite);
 #endif
+
+/* Runs after window_work is cancelled: do not leave the input asleep. */
+static void mt6360_wake_input(void *data)
+{
+	struct mt6360_chg_info *mci = data;
+
+	mt6360_apply_drain(mci, false);
+	wakeup_source_unregister(mci->drain_ws);
+}
+
+static void mt6360_charger_shutdown(struct platform_device *pdev)
+{
+	struct mt6360_chg_info *mci = platform_get_drvdata(pdev);
+
+	if (!mci || !mci->drain_ws)
+		return;
+	/* charge_drain off first: a work item queued from here on cannot start a drain. */
+	mutex_lock(&mci->window_lock);
+	mci->window.drain = false;
+	if (mci->window.draining) {
+		mci->window.draining = false;
+		mt6360_apply_drain(mci, false);
+	}
+	mutex_unlock(&mci->window_lock);
+}
 
 static int mt6360_charger_probe(struct platform_device *pdev)
 {
@@ -1375,6 +1536,12 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 	}
 
 	if (mci->battery) {
+		mci->drain_ws = wakeup_source_register(mci->dev, "mt6360-drain");
+		if (!mci->drain_ws)
+			return -ENOMEM;
+		ret = devm_add_action_or_reset(&pdev->dev, mt6360_wake_input, mci);
+		if (ret)
+			return ret;
 		ret = devm_delayed_work_autocancel(&pdev->dev, &mci->window_work,
 						  mt6360_charge_window_work);
 		if (ret)
@@ -1436,6 +1603,7 @@ static struct platform_driver mt6360_charger_driver = {
 		.of_match_table = mt6360_charger_of_id,
 	},
 	.probe = mt6360_charger_probe,
+	.shutdown = mt6360_charger_shutdown,
 	.id_table = mt6360_charger_id,
 };
 module_platform_driver(mt6360_charger_driver);
