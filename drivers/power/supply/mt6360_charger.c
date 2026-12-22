@@ -168,6 +168,7 @@ struct mt6360_chg_info {
 	bool policy_blocked;
 	bool restore_chg_en;
 	int requested_ichg_ua;
+	int temp_ichg_ua;	/* ceiling from the battery temperature, see mt6360_temp_limit */
 	unsigned long cooling_state;
 	/* r8k-usbhub: the sibling TCPC's tcpm power supply (see mt6360_tcpm_current_ua) */
 	struct power_supply *tcpm_psy;
@@ -444,10 +445,43 @@ static int mt6360_charger_set_online(struct mt6360_chg_info *mci,
 /* Stock clbcct current ceilings in descending order, in microamps. */
 static const int mt6360_cooling_limits[] = { MT6360_ICHG_MAX, 550000, 350000, 150000 };
 
+/*
+ * Charge current by battery temperature. Stock charged with up to 3 A from 0 to
+ * 45 degC; heat and charging in the cold wear a cell, so this is slower at both
+ * ends and 2 A (0.28 C) in between. What the source offers bounds it separately
+ * (mt6360_update_aicr), and below 0 and from 45 degC charging stops
+ * (mt6360_charge_window_block).
+ */
+#define MT6360_ICHG_SLOW_UA	500000
+#define MT6360_ICHG_MEDIUM_UA	1000000
+#define MT6360_ICHG_FULL_UA	2000000
+#define MT6360_TEMP_HYST	20	/* 0.1 degC */
+
+static int mt6360_temp_step(int temp)
+{
+	if (temp < 100 || temp >= 400)
+		return MT6360_ICHG_SLOW_UA;
+	if (temp < 150 || temp >= 350)
+		return MT6360_ICHG_MEDIUM_UA;
+	return MT6360_ICHG_FULL_UA;
+}
+
+/* Slows down at once; speeds up only with the hysteresis to spare on both sides. */
+static int mt6360_temp_limit(int now, int temp)
+{
+	int step = mt6360_temp_step(temp);
+
+	if (step <= now)
+		return step;
+	return max(now, min(mt6360_temp_step(temp - MT6360_TEMP_HYST),
+			    mt6360_temp_step(temp + MT6360_TEMP_HYST)));
+}
+
 static int mt6360_charger_write_ichg(struct mt6360_chg_info *mci, int requested,
 				     unsigned long state)
 {
-	int limit = clamp(requested, MT6360_ICHG_MIN, mt6360_cooling_limits[state]);
+	int limit = clamp(min(requested, mci->temp_ichg_ua), MT6360_ICHG_MIN,
+			  mt6360_cooling_limits[state]);
 	u32 sel;
 
 	linear_range_get_selector_within(&mt6360_chg_range[MT6360_RANGE_ICHG], limit, &sel);
@@ -1112,6 +1146,29 @@ static int mt6360_apply_drain(struct mt6360_chg_info *mci, bool drain)
 	return ret;
 }
 
+/* Called with window_lock held. No reading: the slowest current. */
+static int mt6360_apply_temp_limit(struct mt6360_chg_info *mci, int temp, bool valid)
+{
+	int old = mci->temp_ichg_ua;
+	int limit = valid ? mt6360_temp_limit(old, temp) : MT6360_ICHG_SLOW_UA;
+	int ret;
+
+	/* Bypass mode is for a phone that stays plugged in: nothing is urgent. */
+	if (mci->window.drain)
+		limit = min(limit, MT6360_ICHG_MEDIUM_UA);
+	if (limit == old)
+		return 0;
+	mci->temp_ichg_ua = limit;
+	ret = mt6360_charger_write_ichg(mci, mci->requested_ichg_ua, mci->cooling_state);
+	if (ret) {
+		mci->temp_ichg_ua = old;
+		return ret;
+	}
+	dev_info(mci->dev, "charge current limit %d mA (battery %d.%d degC)\n",
+		 limit / 1000, temp / 10, abs(temp % 10));
+	return 0;
+}
+
 static bool mt6360_charge_hw_safe(struct mt6360_chg_info *mci)
 {
 	unsigned int status, temperature, input, timer;
@@ -1207,6 +1264,10 @@ static void mt6360_charge_window_work(struct work_struct *work)
 	if (!power_supply_get_property(mci->battery, POWER_SUPPLY_PROP_VOLTAGE_NOW,
 				       &value))
 		uv = value.intval;
+	/* Before CHG_EN: charging never starts at a current the battery is too warm for. */
+	ret = mt6360_apply_temp_limit(mci, temp, safe);
+	if (ret)
+		goto out;
 	draining = mt6360_charge_window_drain(&mci->window, soc, temp, uv, safe);
 	/*
 	 * A sleeping input is not a charge fault: read the charger's own safety
@@ -1391,6 +1452,26 @@ static void mt6360_charge_window_validate(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, mt6360_valid_thresholds(75, 101));
 }
 
+static void mt6360_charge_current_by_temperature(struct kunit *test)
+{
+	static const struct { int now, temp, limit; } steps[] = {
+		{ 500000, 250, 2000000 },
+		{ 2000000, 349, 2000000 }, { 2000000, 350, 1000000 },
+		{ 1000000, 349, 1000000 }, { 1000000, 330, 1000000 },
+		{ 1000000, 329, 2000000 },
+		{ 2000000, 400, 500000 }, { 500000, 390, 500000 },
+		{ 500000, 379, 1000000 }, { 500000, 320, 2000000 },
+		{ 2000000, 149, 1000000 }, { 1000000, 169, 1000000 },
+		{ 1000000, 170, 2000000 },
+		{ 1000000, 99, 500000 }, { 500000, 119, 500000 },
+		{ 500000, 120, 1000000 }, { 2000000, -50, 500000 },
+	};
+
+	for (int i = 0; i < ARRAY_SIZE(steps); i++)
+		KUNIT_EXPECT_EQ_MSG(test, mt6360_temp_limit(steps[i].now, steps[i].temp),
+				    steps[i].limit, "%d uA at %d", steps[i].now, steps[i].temp);
+}
+
 static void mt6360_charge_window_drains(struct kunit *test)
 {
 	struct mt6360_charge_window window = { .start = 50, .stop = 60 };
@@ -1425,6 +1506,7 @@ static struct kunit_case mt6360_charge_window_cases[] = {
 	KUNIT_CASE(mt6360_charge_window_disable),
 	KUNIT_CASE(mt6360_charge_window_validate),
 	KUNIT_CASE(mt6360_charge_window_drains),
+	KUNIT_CASE(mt6360_charge_current_by_temperature),
 	{}
 };
 
@@ -1507,7 +1589,15 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 
 	cooling = IS_ENABLED(CONFIG_THERMAL_OF) &&
 		  device_property_present(mci->dev, "#cooling-cells");
-	if (cooling) {
+	mci->temp_ichg_ua = MT6360_ICHG_MAX;
+	if (mci->battery) {
+		/* Not LK's 500 mA; the first window_work pass raises it by temperature. */
+		mci->requested_ichg_ua = MT6360_ICHG_FULL_UA;
+		mci->temp_ichg_ua = MT6360_ICHG_SLOW_UA;
+		ret = mt6360_charger_write_ichg(mci, mci->requested_ichg_ua, 0);
+		if (ret)
+			return dev_err_probe(mci->dev, ret, "Failed to set charge current\n");
+	} else if (cooling) {
 		union power_supply_propval ichg;
 
 		ret = mt6360_charger_get_ichg(mci, &ichg);
@@ -1536,7 +1626,7 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 	}
 
 	if (mci->battery) {
-		mci->drain_ws = wakeup_source_register(mci->dev, "mt6360-drain");
+		mci->drain_ws = wakeup_source_register(NULL, "mt6360-drain");
 		if (!mci->drain_ws)
 			return -ENOMEM;
 		ret = devm_add_action_or_reset(&pdev->dev, mt6360_wake_input, mci);
